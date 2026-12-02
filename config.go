@@ -19,6 +19,7 @@ type Config struct {
 	AllowedDMUsers     []string          `json:"allowed_dm_users,omitempty"`
 	ChannelScopes      map[string]string `json:"channel_scopes,omitempty"`
 	ApprovalChannel    string            `json:"approval_channel,omitempty"`
+	ApprovalRouting    string            `json:"approval_routing,omitempty"`
 	ApprovalUsers      []string          `json:"approval_users,omitempty"`
 	ApprovalTimeoutSec int               `json:"approval_timeout_sec,omitempty"`
 	Token              string            `json:"-"`
@@ -91,6 +92,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_CHANNEL")); v != "" {
 		cfg.ApprovalChannel = v
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_ROUTING")); v != "" {
+		cfg.ApprovalRouting = strings.ToLower(v)
+	}
 	if v, ok := os.LookupEnv("INTERN_APPROVAL_USERS"); ok {
 		cfg.ApprovalUsers = splitCSV(v)
 	}
@@ -123,6 +127,10 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if cfg.ApprovalTimeoutSec <= 0 {
 		cfg.ApprovalTimeoutSec = 180
+	}
+	cfg.ApprovalRouting = strings.ToLower(strings.TrimSpace(cfg.ApprovalRouting))
+	if cfg.ApprovalRouting == "" {
+		cfg.ApprovalRouting = "active"
 	}
 	return cfg, nil
 }

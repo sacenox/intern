@@ -39,18 +39,20 @@ type DaemonStatus struct {
 }
 
 type Daemon struct {
-	cfg       Config
-	irvc      *IrvcClient
-	queue     *EventQueue
-	approvals *approvalHub
-	logger    *log.Logger
-	watchers  atomic.Int64
-	mu        sync.RWMutex
-	connected bool
-	self      IrvcUser
-	lastError string
-	channels  map[int64]IrvcChannel
-	ws        *wsConn
+	cfg         Config
+	irvc        *IrvcClient
+	queue       *EventQueue
+	approvals   *approvalHub
+	logger      *log.Logger
+	watchers    atomic.Int64
+	mu          sync.RWMutex
+	connected   bool
+	self        IrvcUser
+	lastError   string
+	channels    map[int64]IrvcChannel
+	ws          *wsConn
+	lastEvent   QueueEvent
+	lastEventAt time.Time
 }
 
 func runDaemon(cfg Config) error {
@@ -139,6 +141,24 @@ func listenUnix(path string) (net.Listener, error) {
 		return nil, fmt.Errorf("chmod %s: %w", path, err)
 	}
 	return ln, nil
+}
+
+func (d *Daemon) recordActiveEvent(ev QueueEvent) {
+	d.mu.Lock()
+	d.lastEvent = ev
+	d.lastEventAt = time.Now()
+	d.mu.Unlock()
+}
+
+func (d *Daemon) activeApprovalTarget() (int64, int64) {
+	d.mu.RLock()
+	ev := d.lastEvent
+	at := d.lastEventAt
+	d.mu.RUnlock()
+	if ev.ChannelID <= 0 || at.IsZero() || time.Since(at) > 15*time.Minute {
+		return 0, 0
+	}
+	return ev.ChannelID, ev.ThreadRootID
 }
 
 func (d *Daemon) setConnected(ok bool, errMsg string, ws *wsConn) {
@@ -454,6 +474,7 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 		}
 		flusher.Flush()
 		lastSeq = ev.Seq
+		d.recordActiveEvent(ev)
 		return d.queue.Advance(ev.Seq)
 	}
 

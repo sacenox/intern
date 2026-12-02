@@ -307,13 +307,13 @@ def main():
             th.start()
 
             def find_approval_msg():
-                _, _, dm_hist = json_req("GET", f"{irvc_url}/api/channels/{dm_id}/messages", headers=human_hdrs)
-                for m in reversed(dm_hist["messages"]):
+                _, _, th_data = json_req("GET", f"{irvc_url}/api/messages/{mention_msg['id']}/thread", headers=human_hdrs)
+                for m in reversed(th_data["replies"]):
                     if "git push origin staging" in m["body"]:
                         return m
                 return None
 
-            app_msg = wait_for(find_approval_msg, desc="approval prompt posted in DM")
+            app_msg = wait_for(find_approval_msg, desc="approval prompt routed to active channel thread")
             json_req("POST", f"{irvc_url}/api/messages/{app_msg['id']}/reactions", {"reaction": "+1"}, headers=human_hdrs)
             th.join(timeout=5)
             assert not th.is_alive(), "hook pre-tool did not finish after +1 reaction"
@@ -324,7 +324,7 @@ def main():
 
             def run_deny():
                 p = subprocess.run(
-                    [intern_bin, "approve", "--timeout", "10", "rm -rf /tmp/demo"],
+                    [intern_bin, "approve", "--channel", "alice", "--timeout", "10", "rm -rf /tmp/demo"],
                     env=cli_env,
                     capture_output=True,
                     text=True,
@@ -347,7 +347,7 @@ def main():
             th2.join(timeout=5)
             assert not th2.is_alive(), "approve did not finish after DM 'n' reply"
             assert deny_res["rc"] == 2 and deny_res["out"]["status"] == "denied", deny_res
-            print("9. chat approval verified (+1 reaction allow, DM 'n' deny without queueing)")
+            print("9. chat approval verified (active channel/thread routing +1 allow, DM override 'n' deny)")
 
             time.sleep(0.15)
             st2 = json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True))

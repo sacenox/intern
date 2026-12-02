@@ -50,7 +50,7 @@ make build
 
 `intern` includes two hook commands compatible with agent `hooks.json` (`PreToolUse` and `Stop`):
 
-- `intern hook pre-tool` gates unsandboxed `run_command` calls (`BypassSandbox: true`) by posting the command to your approval DM. React `+1` (or reply `y`) to approve, `-1` (or `n`) to deny, or let it time out to fall back to the local terminal prompt. Sandboxed commands pass straight through.
+- `intern hook pre-tool` gates unsandboxed `run_command` calls (`BypassSandbox: true`) by posting the command to the active channel or thread (falling back to your approval DM). React `+1` (or reply `y`) to approve, `-1` (or `n`) to deny, or let it time out to fall back to the local terminal prompt. Sandboxed commands pass straight through.
 - `intern hook stop` checks `watchers` in `intern status` and asks the agent to re-arm `intern watch --once` if the daemon is connected with zero active watchers.
 
 Example `.agents/hooks.json`:
@@ -94,7 +94,8 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | none | Optional list of allowed channel names or IDs (unset allows all, `[]` allows none) |
 | `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | none | Optional list of allowed DM usernames (unset allows all, `[]` allows none) |
 | `channel_scopes` | none | none | Optional map of channel ID or name to visibility scope (`private` or `shared`) |
-| `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Target DM username or channel ID for `intern approve` (defaults to first approver DM) |
+| `approval_routing` | `INTERN_APPROVAL_ROUTING` | none | Approval target routing: `active` (default, active channel/thread with DM fallback) or `dm` |
+| `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Fallback DM username or channel ID for `intern approve` (defaults to first approver DM) |
 | `approval_users` | `INTERN_APPROVAL_USERS` | none | Usernames authorized to approve commands (defaults to `allowed_dm_users`) |
 | `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
 | none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |

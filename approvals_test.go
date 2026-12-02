@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestApprovalHubReactionAndReply(t *testing.T) {
@@ -165,3 +166,52 @@ func TestHookPreToolAndStop(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestActiveApprovalRoutingAndFallback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/channels" {
+			writeJSON(w, http.StatusOK, []IrvcChannel{
+				{ID: 54, Type: "text", Name: "dev"},
+				{ID: 55, Type: "dm", Name: "alice"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	d := &Daemon{
+		cfg: Config{
+			ApprovalRouting: "active",
+			AllowedDMUsers:  []string{"alice"},
+		},
+		irvc:     newIrvcClient(srv.URL, "tok"),
+		channels: map[int64]IrvcChannel{},
+	}
+
+	ch, threadID, err := d.resolveApprovalChannel("")
+	if err != nil || ch.ID != 55 || threadID != 0 {
+		t.Fatalf("expected DM fallback with no active event: ch=%+v thread=%d err=%v", ch, threadID, err)
+	}
+
+	d.recordActiveEvent(QueueEvent{ChannelID: 54, ThreadRootID: 99})
+	ch, threadID, err = d.resolveApprovalChannel("")
+	if err != nil || ch.ID != 54 || threadID != 99 {
+		t.Fatalf("expected active channel 54 thread 99: ch=%+v thread=%d err=%v", ch, threadID, err)
+	}
+
+	d.mu.Lock()
+	d.lastEventAt = time.Now().Add(-20 * time.Minute)
+	d.mu.Unlock()
+	ch, threadID, err = d.resolveApprovalChannel("")
+	if err != nil || ch.ID != 55 || threadID != 0 {
+		t.Fatalf("expected DM fallback when active event stale: ch=%+v thread=%d err=%v", ch, threadID, err)
+	}
+
+	d.recordActiveEvent(QueueEvent{ChannelID: 54, ThreadRootID: 99})
+	d.cfg.ApprovalRouting = "dm"
+	ch, threadID, err = d.resolveApprovalChannel("")
+	if err != nil || ch.ID != 55 || threadID != 0 {
+		t.Fatalf("expected DM when approval_routing=dm: ch=%+v thread=%d err=%v", ch, threadID, err)
+	}
+}

@@ -167,8 +167,22 @@ func formatApprovalPrompt(req ApprovalRequest) string {
 	return b.String()
 }
 
-func (d *Daemon) resolveApprovalChannel(override string) (IrvcChannel, error) {
+func (d *Daemon) resolveApprovalChannel(override string) (IrvcChannel, int64, error) {
+	chs, err := d.refreshChannels()
+	if err != nil {
+		return IrvcChannel{}, 0, err
+	}
+
 	target := strings.TrimSpace(override)
+	if target == "" && d.cfg.ApprovalRouting != "dm" {
+		if activeChID, activeThreadID := d.activeApprovalTarget(); activeChID > 0 {
+			for _, ch := range chs {
+				if ch.ID == activeChID {
+					return ch, activeThreadID, nil
+				}
+			}
+		}
+	}
 	if target == "" {
 		target = strings.TrimSpace(d.cfg.ApprovalChannel)
 	}
@@ -178,40 +192,36 @@ func (d *Daemon) resolveApprovalChannel(override string) (IrvcChannel, error) {
 		}
 	}
 
-	chs, err := d.refreshChannels()
-	if err != nil {
-		return IrvcChannel{}, err
-	}
 	if target == "" {
 		for _, ch := range chs {
 			if ch.Type == "dm" {
-				return ch, nil
+				return ch, 0, nil
 			}
 		}
-		return IrvcChannel{}, errors.New("no approval channel configured and no DM channel found")
+		return IrvcChannel{}, 0, errors.New("no approval channel configured and no DM channel found")
 	}
 
 	if id, err := strconv.ParseInt(target, 10, 64); err == nil && id > 0 {
 		for _, ch := range chs {
 			if ch.ID == id {
-				return ch, nil
+				return ch, 0, nil
 			}
 		}
-		return IrvcChannel{}, fmt.Errorf("approval channel id %d not found", id)
+		return IrvcChannel{}, 0, fmt.Errorf("approval channel id %d not found", id)
 	}
 
 	trimmed := strings.TrimPrefix(target, "#")
 	for _, ch := range chs {
 		if ch.Type == "dm" && strings.EqualFold(ch.Name, trimmed) {
-			return ch, nil
+			return ch, 0, nil
 		}
 	}
 	for _, ch := range chs {
 		if strings.EqualFold(ch.Name, trimmed) {
-			return ch, nil
+			return ch, 0, nil
 		}
 	}
-	return IrvcChannel{}, fmt.Errorf("approval channel %q not found", target)
+	return IrvcChannel{}, 0, fmt.Errorf("approval channel %q not found", target)
 }
 
 func (d *Daemon) handleApprove(w http.ResponseWriter, r *http.Request) {
@@ -220,7 +230,7 @@ func (d *Daemon) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("command is required"))
 		return
 	}
-	ch, err := d.resolveApprovalChannel(req.Channel)
+	ch, threadRootID, err := d.resolveApprovalChannel(req.Channel)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -234,7 +244,7 @@ func (d *Daemon) handleApprove(w http.ResponseWriter, r *http.Request) {
 	}
 
 	prompt := formatApprovalPrompt(req)
-	msg, err := d.irvc.SendMessage(ch.ID, prompt, 0, 0)
+	msg, err := d.irvc.SendMessage(ch.ID, prompt, 0, threadRootID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
