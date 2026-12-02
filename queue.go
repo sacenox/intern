@@ -13,15 +13,18 @@ import (
 )
 
 type QueueEvent struct {
-	Seq         int64  `json:"seq"`
-	Kind        string `json:"kind"`
-	ChannelID   int64  `json:"channelId"`
-	ChannelType string `json:"channelType"`
-	ChannelName string `json:"channelName"`
-	MessageID   int64  `json:"messageId"`
-	Author      string `json:"author"`
-	Body        string `json:"body"`
-	CreatedAt   int64  `json:"createdAt"`
+	Seq          int64  `json:"seq"`
+	Kind         string `json:"kind"`
+	ChannelID    int64  `json:"channelId"`
+	ChannelType  string `json:"channelType"`
+	ChannelName  string `json:"channelName"`
+	Scope        string `json:"scope,omitempty"`
+	MessageID    int64  `json:"messageId"`
+	ReplyToID    int64  `json:"replyToId,omitempty"`
+	ThreadRootID int64  `json:"threadRootId,omitempty"`
+	Author       string `json:"author"`
+	Body         string `json:"body"`
+	CreatedAt    int64  `json:"createdAt"`
 }
 
 type EventQueue struct {
@@ -190,8 +193,25 @@ func formatWatchLine(ev QueueEvent) string {
 	body := quoteSingleLine(ev.Body, 200)
 	by := quoteSingleLine(ev.Author, 60)
 	chName := quoteSingleLine(ev.ChannelName, 60)
-	return fmt.Sprintf("EVENT %s #%d channel=%d(%s) msg=%d by=%s %s",
-		ev.Kind, ev.Seq, ev.ChannelID, chName, ev.MessageID, by, body)
+	scope := ev.Scope
+	if scope == "" {
+		if ev.ChannelType == "dm" {
+			scope = "private"
+		} else {
+			scope = "shared"
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "EVENT %s #%d channel=%d(%s) scope=%s msg=%d",
+		ev.Kind, ev.Seq, ev.ChannelID, chName, scope, ev.MessageID)
+	if ev.ReplyToID > 0 {
+		fmt.Fprintf(&b, " reply_to=%d", ev.ReplyToID)
+	}
+	if ev.ThreadRootID > 0 {
+		fmt.Fprintf(&b, " thread=%d", ev.ThreadRootID)
+	}
+	fmt.Fprintf(&b, " by=%s %s", by, body)
+	return b.String()
 }
 
 func quoteSingleLine(raw string, maxChars int) string {

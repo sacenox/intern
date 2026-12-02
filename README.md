@@ -7,8 +7,8 @@ Headless chat bridge and MCP sidecar that lets any coding agent act as a general
 ## Architecture
 
 - `intern daemon` holds `INTERN_IRVC_TOKEN`, stays connected to `irvc` over `/api/ws`, catches up unread DMs and direct `@intern` mentions on start and reconnect, appends each event to `$XDG_STATE_HOME/intern/events.jsonl`, and serves a local Unix socket at `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
-- `intern watch` streams one `EVENT` line per incoming message (`--once` exits after the first event for plain background shells). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks delivery so events arriving between `--once` runs are never dropped.
-- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern reply`, `react`, `history`, `upload`, `channels`, `read`, `typing`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
+- `intern watch` streams one `EVENT` line per incoming message (`--once` drains any unread backlog as a batch or waits for the next event, then exits). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks delivery so events arriving between `--once` runs are never dropped.
+- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `hook`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
 
 ## Install
 
@@ -31,7 +31,9 @@ make build
    ```json
    {
      "irvc_url": "https://chat.example.com",
-     "repos_dir": "/home/you/repos"
+     "repos_dir": "/home/you/repos",
+     "allowed_channels": ["dev"],
+     "allowed_dm_users": ["alice"]
    }
    ```
 
@@ -43,6 +45,41 @@ make build
    ```
 
 4. Register `./intern mcp` in your coding agent (or use the CLI commands directly), install [skills/intern/SKILL.md](skills/intern/SKILL.md), open your coding agent in your repos folder, and tell it to use the `intern` skill.
+
+## Agent lifecycle hooks
+
+`intern` includes two hook commands compatible with agent `hooks.json` (`PreToolUse` and `Stop`):
+
+- `intern hook pre-tool` gates unsandboxed `run_command` calls (`BypassSandbox: true`) by posting the command to your approval DM. React `+1` (or reply `y`) to approve, `-1` (or `n`) to deny, or let it time out to fall back to the local terminal prompt. Sandboxed commands pass straight through.
+- `intern hook stop` checks `watchers` in `intern status` and asks the agent to re-arm `intern watch --once` if the daemon is connected with zero active watchers.
+
+Example `.agents/hooks.json`:
+
+```json
+{
+  "intern-bridge": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "intern hook pre-tool --timeout 180",
+            "timeout": 190
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "intern hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
+```
 
 ## Configuration
 
@@ -56,6 +93,10 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `state_dir` | `INTERN_STATE_DIR` | `--state-dir` | Directory for `events.jsonl` and `cursor` |
 | `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | none | Optional list of allowed channel names or IDs (unset allows all, `[]` allows none) |
 | `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | none | Optional list of allowed DM usernames (unset allows all, `[]` allows none) |
+| `channel_scopes` | none | none | Optional map of channel ID or name to visibility scope (`private` or `shared`) |
+| `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Target DM username or channel ID for `intern approve` (defaults to first approver DM) |
+| `approval_users` | `INTERN_APPROVAL_USERS` | none | Usernames authorized to approve commands (defaults to `allowed_dm_users`) |
+| `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
 | none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |
 
 ## Development

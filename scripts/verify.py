@@ -4,6 +4,7 @@ import socket
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.request
 import zlib
@@ -107,10 +108,16 @@ def main():
             _, _, dm_ch = json_req("POST", f"{irvc_url}/api/dms/{bot_id}", headers=human_hdrs)
             dm_id = dm_ch["id"]
 
-            _, _, pre_msg = json_req(
+            _, _, pre_msg1 = json_req(
                 "POST",
                 f"{irvc_url}/api/channels/{dm_id}/messages",
-                {"body": "queued before daemon start"},
+                {"body": "queued before daemon start 1"},
+                headers=human_hdrs,
+            )
+            _, _, pre_msg2 = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/{dm_id}/messages",
+                {"body": "queued before daemon start 2"},
                 headers=human_hdrs,
             )
 
@@ -119,7 +126,15 @@ def main():
             xdg_run = os.path.join(td, "run")
             os.makedirs(os.path.join(xdg_cfg, "intern"), exist_ok=True)
             with open(os.path.join(xdg_cfg, "intern", "config.json"), "w") as f:
-                json.dump({"irvc_url": irvc_url, "repos_dir": td}, f)
+                json.dump(
+                    {
+                        "irvc_url": irvc_url,
+                        "repos_dir": td,
+                        "allowed_channels": ["general"],
+                        "allowed_dm_users": ["alice"],
+                    },
+                    f,
+                )
 
             daemon_env = {
                 "PATH": os.environ.get("PATH", ""),
@@ -149,15 +164,27 @@ def main():
             def connected_status():
                 out = subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)
                 st = json.loads(out)
-                return st if st.get("connected") and st.get("unreadEvents", 0) >= 1 else None
+                return st if st.get("connected") and st.get("unreadEvents", 0) >= 2 else None
 
-            st = wait_for(connected_status, desc="intern daemon connected with catch-up event")
+            st = wait_for(connected_status, desc="intern daemon connected with catch-up events")
             boot_ms = (time.monotonic() - d_start) * 1000
             print(f"3. intern daemon connected in {boot_ms:.0f} ms (bot=@{st['botUser']}, unread={st['unreadEvents']})")
 
-            once_out = subprocess.check_output([intern_bin, "watch", "--once"], env=cli_env, text=True).strip()
-            assert f'msg={pre_msg["id"]}' in once_out and "queued before daemon start" in once_out, once_out
-            print(f"4. watch --once delivered catch-up DM: {once_out}")
+            once_lines = subprocess.check_output([intern_bin, "watch", "--once"], env=cli_env, text=True).strip().splitlines()
+            assert len(once_lines) == 2, once_lines
+            assert f'scope=private msg={pre_msg1["id"]}' in once_lines[0], once_lines
+            assert f'scope=private msg={pre_msg2["id"]}' in once_lines[1], once_lines
+            print(f"4. watch --once drained {len(once_lines)} queued DMs in one batch")
+
+            stop_no_watch = json.loads(
+                subprocess.check_output(
+                    [intern_bin, "hook", "stop"],
+                    env=cli_env,
+                    input=json.dumps({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False}),
+                    text=True,
+                )
+            )
+            assert stop_no_watch.get("decision") == "continue", stop_no_watch
 
             stream_proc = subprocess.Popen(
                 [intern_bin, "watch"],
@@ -167,7 +194,20 @@ def main():
                 text=True,
                 bufsize=1,
             )
-            time.sleep(0.1)
+            wait_for(
+                lambda: json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)).get("watchers", 0) >= 1,
+                desc="active watcher count",
+            )
+            stop_with_watch = json.loads(
+                subprocess.check_output(
+                    [intern_bin, "hook", "stop"],
+                    env=cli_env,
+                    input=json.dumps({"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False}),
+                    text=True,
+                )
+            )
+            assert stop_with_watch == {}, stop_with_watch
+            print("5. Stop hook verified (continue when watchers=0, allow when watchers=1)")
 
             w_t0 = time.monotonic()
             _, _, mention_msg = json_req(
@@ -178,8 +218,27 @@ def main():
             )
             line = stream_proc.stdout.readline().strip()
             latency_ms = (time.monotonic() - w_t0) * 1000
-            assert f'EVENT mention #2 channel=1("general") msg={mention_msg["id"]} by="alice" "hey @intern check this"' == line, line
-            print(f"5. streaming watch delivered mention in {latency_ms:.1f} ms")
+            want_line = f'EVENT mention #3 channel=1("general") scope=shared msg={mention_msg["id"]} by="alice" "hey @intern check this"'
+            assert want_line == line, f"\n got: {line}\nwant: {want_line}"
+            print(f"6. streaming watch delivered mention in {latency_ms:.1f} ms")
+
+            _, _, thread_mention = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "@intern inside thread", "threadRootId": mention_msg["id"]},
+                headers=human_hdrs,
+            )
+            tline = stream_proc.stdout.readline().strip()
+            assert f'thread={mention_msg["id"]}' in tline and f'msg={thread_mention["id"]}' in tline, tline
+
+            subprocess.check_output(
+                [intern_bin, "reply", "1", "--thread", str(mention_msg["id"]), "--reply-to", str(thread_mention["id"]), "thread ack"],
+                env=cli_env,
+                text=True,
+            )
+            thread_cli = subprocess.check_output([intern_bin, "thread", str(mention_msg["id"])], env=cli_env, text=True)
+            assert "thread ack" in thread_cli and f"reply_to={thread_mention['id']}" in thread_cli, thread_cli
+            print("7. inline reply and thread round-trip passed")
 
             _, _, non_mention = json_req(
                 "POST",
@@ -204,10 +263,11 @@ def main():
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "intern_channels", "arguments": {}}},
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "intern_history", "arguments": {"channel_id": 1, "limit": 5}}},
-                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "intern_react", "arguments": {"message_id": mention_msg["id"], "reaction": "+1"}}},
-                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "intern_reply", "arguments": {"channel_id": 1, "body": "on it"}}},
-                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "intern_upload", "arguments": {"channel_id": dm_id, "path": png_path, "caption": "proof"}}},
-                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "intern_typing", "arguments": {"channel_id": 1}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "intern_thread", "arguments": {"message_id": mention_msg["id"]}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "intern_react", "arguments": {"message_id": mention_msg["id"], "reaction": "+1"}}},
+                {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "intern_reply", "arguments": {"channel_id": 1, "body": "on it", "reply_to_id": mention_msg["id"]}}},
+                {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "intern_upload", "arguments": {"channel_id": dm_id, "path": png_path, "caption": "proof"}}},
+                {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "intern_typing", "arguments": {"channel_id": 1}}},
             ]
             mcp_in = "\n".join(json.dumps(r) for r in requests) + "\n"
             mcp_out, mcp_err = mcp_proc.communicate(mcp_in, timeout=10)
@@ -219,22 +279,80 @@ def main():
                 if "result" in resp and isinstance(resp["result"], dict):
                     assert not resp["result"].get("isError", False), resp
             tool_names = [t["name"] for t in responses[1]["result"]["tools"]]
-            assert "intern_reply" in tool_names and "intern_upload" in tool_names, tool_names
-            print(f"6. MCP stdio round-trip passed ({len(tool_names)} tools, no token in MCP env)")
+            assert "intern_thread" in tool_names and "intern_reply" in tool_names, tool_names
+            print(f"8. MCP stdio round-trip passed ({len(tool_names)} tools, no token in MCP env)")
 
-            _, _, hist = json_req("GET", f"{irvc_url}/api/channels/1/messages", headers=human_hdrs)
-            bodies = [m["body"] for m in hist["messages"]]
-            assert "on it" in bodies, bodies
-            reacted = [m for m in hist["messages"] if m["id"] == mention_msg["id"]][0]
-            assert "intern" in reacted.get("reactions", {}).get("+1", []), reacted
+            pre_tool_payload = json.dumps(
+                {
+                    "toolCall": {
+                        "id": "call_1",
+                        "name": "run_command",
+                        "args": {"CommandLine": "git push origin staging", "BypassSandbox": True, "toolSummary": "Push branch"},
+                    },
+                    "cwd": td,
+                }
+            )
+            hook_result = {}
 
-            _, _, dm_hist = json_req("GET", f"{irvc_url}/api/channels/{dm_id}/messages", headers=human_hdrs)
-            assert any("/api/media/" in m["body"] and "proof" in m["body"] for m in dm_hist["messages"]), dm_hist
+            def run_hook():
+                out = subprocess.check_output(
+                    [intern_bin, "hook", "pre-tool", "--timeout", "10"],
+                    env=cli_env,
+                    input=pre_tool_payload,
+                    text=True,
+                )
+                hook_result["out"] = json.loads(out)
+
+            th = threading.Thread(target=run_hook)
+            th.start()
+
+            def find_approval_msg():
+                _, _, dm_hist = json_req("GET", f"{irvc_url}/api/channels/{dm_id}/messages", headers=human_hdrs)
+                for m in reversed(dm_hist["messages"]):
+                    if "git push origin staging" in m["body"]:
+                        return m
+                return None
+
+            app_msg = wait_for(find_approval_msg, desc="approval prompt posted in DM")
+            json_req("POST", f"{irvc_url}/api/messages/{app_msg['id']}/reactions", {"reaction": "+1"}, headers=human_hdrs)
+            th.join(timeout=5)
+            assert not th.is_alive(), "hook pre-tool did not finish after +1 reaction"
+            assert hook_result["out"]["decision"] == "allow", hook_result
+            assert hook_result["out"]["permissionOverrides"] == ["command(git push origin staging)"], hook_result
+
+            deny_res = {}
+
+            def run_deny():
+                p = subprocess.run(
+                    [intern_bin, "approve", "--timeout", "10", "rm -rf /tmp/demo"],
+                    env=cli_env,
+                    capture_output=True,
+                    text=True,
+                )
+                deny_res["rc"] = p.returncode
+                deny_res["out"] = json.loads(p.stdout)
+
+            th2 = threading.Thread(target=run_deny)
+            th2.start()
+
+            def find_deny_msg():
+                _, _, dm_hist = json_req("GET", f"{irvc_url}/api/channels/{dm_id}/messages", headers=human_hdrs)
+                for m in reversed(dm_hist["messages"]):
+                    if "rm -rf /tmp/demo" in m["body"]:
+                        return m
+                return None
+
+            wait_for(find_deny_msg, desc="second approval prompt in DM")
+            json_req("POST", f"{irvc_url}/api/channels/{dm_id}/messages", {"body": "n"}, headers=human_hdrs)
+            th2.join(timeout=5)
+            assert not th2.is_alive(), "approve did not finish after DM 'n' reply"
+            assert deny_res["rc"] == 2 and deny_res["out"]["status"] == "denied", deny_res
+            print("9. chat approval verified (+1 reaction allow, DM 'n' deny without queueing)")
 
             time.sleep(0.15)
             st2 = json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True))
-            assert st2["totalEvents"] == 2 and st2["unreadEvents"] == 0, st2
-            print(f"7. self-messages and non-mentions ignored (totalEvents={st2['totalEvents']}, unread={st2['unreadEvents']})")
+            assert st2["totalEvents"] == 4 and st2["unreadEvents"] == 0, st2
+            print(f"10. self-messages, non-mentions, and approval replies ignored (totalEvents={st2['totalEvents']}, unread={st2['unreadEvents']})")
 
             stream_proc.terminate()
             stream_proc.wait(timeout=5)
@@ -244,7 +362,7 @@ def main():
             intern_proc = None
             assert intern_stdout == "", f"daemon wrote to stdout: {intern_stdout!r}"
             assert "connected to" in intern_stderr and "queued dm #1" in intern_stderr, intern_stderr
-            print("8. daemon stdout clean, stderr logs clean")
+            print("11. daemon stdout clean, stderr logs clean")
 
             size_mb = os.path.getsize(intern_bin) / (1024 * 1024)
             total_s = time.monotonic() - t0

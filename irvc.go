@@ -30,15 +30,28 @@ type IrvcChannel struct {
 	Members  []int64 `json:"members,omitempty"`
 }
 
+type IrvcReplyRef struct {
+	ID       int64  `json:"id"`
+	Username string `json:"username,omitempty"`
+	Body     string `json:"body,omitempty"`
+	Deleted  bool   `json:"deleted,omitempty"`
+}
+
 type IrvcMessage struct {
-	ID        int64               `json:"id"`
-	ChannelID int64               `json:"channelId"`
-	UserID    int64               `json:"userId"`
-	Username  string              `json:"username"`
-	Body      string              `json:"body"`
-	CreatedAt int64               `json:"createdAt"`
-	EditedAt  int64               `json:"editedAt,omitempty"`
-	Reactions map[string][]string `json:"reactions,omitempty"`
+	ID           int64               `json:"id"`
+	ChannelID    int64               `json:"channelId"`
+	UserID       int64               `json:"userId"`
+	Username     string              `json:"username"`
+	Body         string              `json:"body"`
+	CreatedAt    int64               `json:"createdAt"`
+	EditedAt     int64               `json:"editedAt,omitempty"`
+	ReplyToID    int64               `json:"replyToId,omitempty"`
+	ReplyTo      *IrvcReplyRef       `json:"replyTo,omitempty"`
+	ThreadRootID int64               `json:"threadRootId,omitempty"`
+	ThreadCount  int                 `json:"threadCount,omitempty"`
+	ThreadLastAt int64               `json:"threadLastAt,omitempty"`
+	ThreadUsers  []string            `json:"threadUsers,omitempty"`
+	Reactions    map[string][]string `json:"reactions,omitempty"`
 }
 
 type IrvcMention struct {
@@ -141,15 +154,42 @@ func (c *IrvcClient) Mentions() ([]IrvcMention, error) {
 	return resp.Mentions, err
 }
 
-func (c *IrvcClient) SendMessage(channelID int64, body string) (IrvcMessage, error) {
+func (c *IrvcClient) SendMessage(channelID int64, body string, replyToID, threadRootID int64) (IrvcMessage, error) {
+	payload := map[string]any{"body": body}
+	if replyToID > 0 {
+		payload["replyToId"] = replyToID
+	}
+	if threadRootID > 0 {
+		payload["threadRootId"] = threadRootID
+	}
 	var msg IrvcMessage
 	err := c.doJSON(
 		http.MethodPost,
 		fmt.Sprintf("/api/channels/%d/messages", channelID),
+		payload,
+		&msg,
+	)
+	return msg, err
+}
+
+func (c *IrvcClient) EditMessage(messageID int64, body string) (IrvcMessage, error) {
+	var msg IrvcMessage
+	err := c.doJSON(
+		http.MethodPatch,
+		fmt.Sprintf("/api/messages/%d", messageID),
 		map[string]string{"body": body},
 		&msg,
 	)
 	return msg, err
+}
+
+func (c *IrvcClient) Thread(messageID int64) (IrvcMessage, []IrvcMessage, error) {
+	var resp struct {
+		Root    IrvcMessage   `json:"root"`
+		Replies []IrvcMessage `json:"replies"`
+	}
+	err := c.doJSON(http.MethodGet, fmt.Sprintf("/api/messages/%d/thread", messageID), nil, &resp)
+	return resp.Root, resp.Replies, err
 }
 
 func (c *IrvcClient) ToggleReaction(messageID int64, reaction string) (IrvcMessage, error) {

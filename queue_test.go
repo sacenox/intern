@@ -67,9 +67,27 @@ func TestEventQueueAppendDedupAndCursor(t *testing.T) {
 		t.Fatalf("unexpected backlog: %+v", backlog)
 	}
 	line := formatWatchLine(backlog[0])
-	want := `EVENT dm #2 channel=2("alice") msg=11 by="alice" "hello world"`
+	want := `EVENT dm #2 channel=2("alice") scope=private msg=11 by="alice" "hello world"`
 	if line != want {
 		t.Fatalf("formatWatchLine:\n got: %s\nwant: %s", line, want)
+	}
+
+	threadLine := formatWatchLine(QueueEvent{
+		Seq:          3,
+		Kind:         "mention",
+		ChannelID:    1,
+		ChannelType:  "text",
+		ChannelName:  "dev",
+		Scope:        "shared",
+		MessageID:    25,
+		ReplyToID:    20,
+		ThreadRootID: 15,
+		Author:       "alice",
+		Body:         "@intern check",
+	})
+	wantThread := `EVENT mention #3 channel=1("dev") scope=shared msg=25 reply_to=20 thread=15 by="alice" "@intern check"`
+	if threadLine != wantThread {
+		t.Fatalf("formatWatchLine thread:\n got: %s\nwant: %s", threadLine, wantThread)
 	}
 }
 
@@ -122,5 +140,16 @@ func TestConfigAllowsEvent(t *testing.T) {
 	none := Config{AllowedChannels: []string{}, AllowedDMUsers: []string{}}
 	if none.allowsEvent("mention", devCh, "alice") || none.allowsEvent("dm", dmCh, "alice") {
 		t.Fatal("empty non-nil allowlists should deny all")
+	}
+
+	scoped.ChannelScopes = map[string]string{"#dev": "internal"}
+	if got := scoped.channelScope(devCh); got != "internal" {
+		t.Fatalf("expected override scope internal, got %q", got)
+	}
+	if got := scoped.channelScope(offCh); got != "shared" {
+		t.Fatalf("expected default text scope shared, got %q", got)
+	}
+	if got := scoped.channelScope(dmCh); got != "private" {
+		t.Fatalf("expected default dm scope private, got %q", got)
 	}
 }

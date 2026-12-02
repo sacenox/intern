@@ -5,17 +5,19 @@ description: Act as the user's generalist coding intern over irvc chat. Use when
 
 # Act as intern over irvc
 
-`intern` bridges your coding agent session to `irvc`. The local `intern daemon` holds the bot token, stays connected to `irvc`, and keeps a durable unread queue. You wake on incoming DMs and `@intern` mentions using `intern watch`, then read history, react, reply, and upload screenshots through the `intern` MCP server or CLI.
+`intern` bridges your coding agent session to `irvc`. The local `intern daemon` holds the bot token, stays connected to `irvc`, and keeps a durable unread queue. You wake on incoming DMs and `@intern` mentions using `intern watch`, then read history or threads, react, reply, and upload screenshots through the `intern` MCP server or CLI.
 
 ## Watch for chat messages
 
-1. Check daemon health first with `intern_status` (or `intern status`). Note `reposDir` if configured.
+1. Check daemon health first with `intern_status` (or `intern status`). Note `reposDir` and `watchers`.
 2. Start watching in the background:
-	- For plain background shells that wake you when a command exits (such as Antigravity `run_command`):
+	- For plain background shells that wake you when a command exits:
 
 		```sh
 		intern watch --once
 		```
+
+		When multiple unread messages queued while you were busy, `--once` drains the full unread batch in one wakeup.
 
 	- For streaming monitor tools that wake you on each stdout line:
 
@@ -28,18 +30,19 @@ description: Act as the user's generalist coding intern over irvc chat. Use when
 Each matching event prints one line:
 
 ```text
-EVENT dm #1 channel=2("alice") msg=14 by="alice" "check why tests failed"
-EVENT mention #2 channel=1("general") msg=15 by="alice" "@intern look at my-app"
+EVENT dm #1 channel=2("alice") scope=private msg=14 by="alice" "check why tests failed"
+EVENT mention #2 channel=1("general") scope=shared msg=15 reply_to=10 thread=8 by="alice" "@intern look at my-app"
 ```
 
 ## Handle an incoming message
 
 1. Send `intern_typing` (or `intern typing <channel_id>`) and optionally toggle `+1` with `intern_react` on `msg` so the user knows you picked it up.
-2. Call `intern_history` with `channel_id` to read recent context before acting.
-3. Inspect the relevant repository under your workspace root. Never assume a repo name without checking what exists.
-4. Reply with `intern_reply` (or `intern reply <channel_id> <message>`). Replies mark the channel read automatically.
-5. For visual results or QA evidence, post screenshots or recordings with `intern_upload`.
-6. When `intern watch --once` exited, start `intern watch --once` again before finishing your turn.
+2. Read full context before acting: call `intern_history` for the channel, and call `intern_thread` (or `intern thread <thread_id>`) when `thread=<id>` is present.
+3. Respect `scope=shared` versus `scope=private`. In `scope=shared` channels, never post local machine paths, hostnames, login names, or private operational details.
+4. Keep the watching conversation thin. For multi-step coding, debugging, or QA work, delegate the task to an isolated subagent and keep `intern watch --once` armed so chat stays responsive while work runs.
+5. Reply with `intern_reply` (or `intern reply <channel_id> [--reply-to ID] [--thread ID] <message>`). Replies mark the channel read automatically. Use `--thread` when replying to a thread event and `--reply-to` to quote a specific message in busy channels.
+6. For visual results or QA evidence, post screenshots or recordings with `intern_upload` (which also accepts `--reply-to` and `--thread`).
+7. When `intern watch --once` exited, start `intern watch --once` again before finishing your turn.
 
 ## Reactions
 

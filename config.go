@@ -11,13 +11,17 @@ import (
 )
 
 type Config struct {
-	IrvcURL         string   `json:"irvc_url"`
-	ReposDir        string   `json:"repos_dir"`
-	SocketPath      string   `json:"socket_path"`
-	StateDir        string   `json:"state_dir"`
-	AllowedChannels []string `json:"allowed_channels,omitempty"`
-	AllowedDMUsers  []string `json:"allowed_dm_users,omitempty"`
-	Token           string   `json:"-"`
+	IrvcURL            string            `json:"irvc_url"`
+	ReposDir           string            `json:"repos_dir"`
+	SocketPath         string            `json:"socket_path"`
+	StateDir           string            `json:"state_dir"`
+	AllowedChannels    []string          `json:"allowed_channels,omitempty"`
+	AllowedDMUsers     []string          `json:"allowed_dm_users,omitempty"`
+	ChannelScopes      map[string]string `json:"channel_scopes,omitempty"`
+	ApprovalChannel    string            `json:"approval_channel,omitempty"`
+	ApprovalUsers      []string          `json:"approval_users,omitempty"`
+	ApprovalTimeoutSec int               `json:"approval_timeout_sec,omitempty"`
+	Token              string            `json:"-"`
 }
 
 func configDir() string {
@@ -84,6 +88,17 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v, ok := os.LookupEnv("INTERN_ALLOWED_DM_USERS"); ok {
 		cfg.AllowedDMUsers = splitCSV(v)
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_CHANNEL")); v != "" {
+		cfg.ApprovalChannel = v
+	}
+	if v, ok := os.LookupEnv("INTERN_APPROVAL_USERS"); ok {
+		cfg.ApprovalUsers = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_TIMEOUT_SEC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.ApprovalTimeoutSec = n
+		}
+	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
 
 	if overrides.IrvcURL != "" {
@@ -105,6 +120,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir()
+	}
+	if cfg.ApprovalTimeoutSec <= 0 {
+		cfg.ApprovalTimeoutSec = 180
 	}
 	return cfg, nil
 }
@@ -138,6 +156,42 @@ func (c Config) allowsEvent(kind string, ch IrvcChannel, author string) bool {
 	for _, allowed := range c.AllowedChannels {
 		trimmed := strings.TrimPrefix(allowed, "#")
 		if trimmed == idStr || strings.EqualFold(trimmed, ch.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Config) channelScope(ch IrvcChannel) string {
+	idStr := strconv.FormatInt(ch.ID, 10)
+	for k, v := range c.ChannelScopes {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(k), "#")
+		if trimmed == idStr || strings.EqualFold(trimmed, ch.Name) {
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		}
+	}
+	if ch.Type == "dm" {
+		return "private"
+	}
+	return "shared"
+}
+
+func (c Config) approvers() []string {
+	if c.ApprovalUsers != nil {
+		return c.ApprovalUsers
+	}
+	return c.AllowedDMUsers
+}
+
+func (c Config) canApprove(username string) bool {
+	list := c.approvers()
+	if list == nil {
+		return true
+	}
+	for _, u := range list {
+		if strings.EqualFold(u, username) {
 			return true
 		}
 	}

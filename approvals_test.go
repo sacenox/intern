@@ -1,0 +1,167 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestApprovalHubReactionAndReply(t *testing.T) {
+	allow := func(u string) bool { return strings.EqualFold(u, "alice") }
+
+	hub := newApprovalHub()
+	p := hub.register(100, 55, "prompt")
+
+	if hub.resolveByReaction(IrvcMessage{
+		ID:        100,
+		ChannelID: 55,
+		Reactions: map[string][]string{"+1": {"bob"}},
+	}, allow) {
+		t.Fatal("unauthorized reaction should be ignored")
+	}
+
+	if !hub.resolveByReaction(IrvcMessage{
+		ID:        100,
+		ChannelID: 55,
+		Reactions: map[string][]string{"+1": {"bob", "alice"}},
+	}, allow) {
+		t.Fatal("expected alice +1 reaction to resolve approval")
+	}
+	res := <-p.done
+	if res.Status != "approved" || res.By != "alice" || res.MessageID != 100 {
+		t.Fatalf("unexpected reaction result: %+v", res)
+	}
+
+	p2 := hub.register(200, 55, "prompt 2")
+	dm := IrvcChannel{ID: 55, Type: "dm", Name: "alice"}
+	if hub.resolveByReply(dm, IrvcMessage{ID: 201, ChannelID: 55, Username: "alice", Body: "let's check later"}, allow) {
+		t.Fatal("non-approval message should not be consumed")
+	}
+	if hub.resolveByReply(dm, IrvcMessage{ID: 202, ChannelID: 55, Username: "bob", Body: "no"}, allow) {
+		t.Fatal("unauthorized user reply should not resolve")
+	}
+	if !hub.resolveByReply(dm, IrvcMessage{ID: 203, ChannelID: 55, Username: "alice", Body: "n"}, allow) {
+		t.Fatal("expected single-pending DM reply to resolve")
+	}
+	res2 := <-p2.done
+	if res2.Status != "denied" || res2.By != "alice" || res2.MessageID != 200 {
+		t.Fatalf("unexpected reply result: %+v", res2)
+	}
+
+	p3 := hub.register(300, 55, "prompt 3")
+	p4 := hub.register(301, 55, "prompt 4")
+	if hub.resolveByReply(dm, IrvcMessage{ID: 302, ChannelID: 55, Username: "alice", Body: "yes"}, allow) {
+		t.Fatal("ambiguous DM reply with 2 pending approvals should not resolve without reply_to")
+	}
+	if !hub.resolveByReply(dm, IrvcMessage{ID: 303, ChannelID: 55, Username: "alice", ReplyToID: 301, Body: "yes"}, allow) {
+		t.Fatal("expected inline reply_to to disambiguate pending approval")
+	}
+	res4 := <-p4.done
+	if res4.Status != "approved" || res4.MessageID != 301 {
+		t.Fatalf("unexpected disambiguated result: %+v", res4)
+	}
+	hub.remove(p3.messageID)
+}
+
+func TestHookPreToolAndStop(t *testing.T) {
+	var watchers int64
+	var approveStatus = "approved"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			writeJSON(w, http.StatusOK, DaemonStatus{Connected: true, Watchers: watchers})
+		case "/approve":
+			writeJSON(w, http.StatusOK, ApprovalResult{Status: approveStatus, By: "alice", MessageID: 42})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := &DaemonClient{
+		socketPath: "test",
+		http:       srv.Client(),
+		streamHTTP: srv.Client(),
+	}
+	origTransport := srv.Client().Transport
+	rewrite := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		u := *req.URL
+		u.Scheme = "http"
+		u.Host = strings.TrimPrefix(srv.URL, "http://")
+		cloned := req.Clone(req.Context())
+		cloned.URL = &u
+		if origTransport == nil {
+			return http.DefaultTransport.RoundTrip(cloned)
+		}
+		return origTransport.RoundTrip(cloned)
+	})
+	client.http = &http.Client{Transport: rewrite}
+	client.streamHTTP = &http.Client{Transport: rewrite}
+
+	var out bytes.Buffer
+	sandboxed := `{"toolCall":{"name":"run_command","args":{"CommandLine":"go test","BypassSandbox":false}}}`
+	if err := runPreToolHook(client, preToolHookOpts{}, strings.NewReader(sandboxed), &out); err != nil {
+		t.Fatalf("sandboxed pre-tool: %v", err)
+	}
+	var got preToolHookOutput
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Decision != "allow" || len(got.PermissionOverrides) != 0 {
+		t.Fatalf("unexpected sandboxed decision: %+v (%v)", got, err)
+	}
+
+	out.Reset()
+	unsandboxed := `{"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin staging","BypassSandbox":true,"toolSummary":"Push staging"}},"cwd":"/repo"}`
+	if err := runPreToolHook(client, preToolHookOpts{}, strings.NewReader(unsandboxed), &out); err != nil {
+		t.Fatalf("unsandboxed approved pre-tool: %v", err)
+	}
+	got = preToolHookOutput{}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Decision != "allow" || len(got.PermissionOverrides) != 1 || got.PermissionOverrides[0] != "command(git push origin staging)" {
+		t.Fatalf("unexpected approved decision: %+v (%v)", got, err)
+	}
+
+	approveStatus = "denied"
+	out.Reset()
+	if err := runPreToolHook(client, preToolHookOpts{}, strings.NewReader(unsandboxed), &out); err != nil {
+		t.Fatalf("unsandboxed denied pre-tool: %v", err)
+	}
+	got = preToolHookOutput{}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Decision != "deny" {
+		t.Fatalf("unexpected denied decision: %+v (%v)", got, err)
+	}
+
+	approveStatus = "timeout"
+	out.Reset()
+	if err := runPreToolHook(client, preToolHookOpts{}, strings.NewReader(unsandboxed), &out); err != nil {
+		t.Fatalf("unsandboxed timeout pre-tool: %v", err)
+	}
+	got = preToolHookOutput{}
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Decision != "ask" {
+		t.Fatalf("unexpected timeout decision: %+v (%v)", got, err)
+	}
+
+	out.Reset()
+	stopIn := `{"terminationReason":"NO_TOOL_CALL","fullyIdle":true,"continuationActive":false}`
+	if err := runStopHook(client, strings.NewReader(stopIn), &out); err != nil {
+		t.Fatalf("stop hook (watchers=0): %v", err)
+	}
+	var stopOut stopHookOutput
+	if err := json.Unmarshal(out.Bytes(), &stopOut); err != nil || stopOut.Decision != "continue" {
+		t.Fatalf("expected continue when watchers=0: %+v (%v)", stopOut, err)
+	}
+
+	watchers = 1
+	out.Reset()
+	if err := runStopHook(client, strings.NewReader(stopIn), &out); err != nil {
+		t.Fatalf("stop hook (watchers=1): %v", err)
+	}
+	stopOut = stopHookOutput{}
+	if err := json.Unmarshal(out.Bytes(), &stopOut); err != nil || stopOut.Decision != "" {
+		t.Fatalf("expected empty decision when watchers=1: %+v (%v)", stopOut, err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

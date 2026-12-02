@@ -37,7 +37,7 @@ func newDaemonClient(socketPath string) *DaemonClient {
 	}
 }
 
-func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
+func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqBody any, out any) error {
 	var body io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -53,7 +53,7 @@ func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := c.http.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("intern daemon at %s is not running: %w", c.socketPath, err)
 	}
@@ -72,6 +72,10 @@ func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
+	return c.doJSONWith(c.http, method, path, reqBody, out)
 }
 
 func (c *DaemonClient) Status() (DaemonStatus, error) {
@@ -103,12 +107,28 @@ func (c *DaemonClient) History(channelID int64, limit int, before int64) ([]Irvc
 	return resp.Messages, resp.HasMore, err
 }
 
-func (c *DaemonClient) Reply(channelID int64, body string) (IrvcMessage, error) {
-	var msg IrvcMessage
-	err := c.doJSON(http.MethodPost, "/reply", map[string]any{
+func (c *DaemonClient) Thread(messageID int64) (IrvcMessage, []IrvcMessage, error) {
+	var resp struct {
+		Root    IrvcMessage   `json:"root"`
+		Replies []IrvcMessage `json:"replies"`
+	}
+	err := c.doJSON(http.MethodGet, fmt.Sprintf("/thread?message=%d", messageID), nil, &resp)
+	return resp.Root, resp.Replies, err
+}
+
+func (c *DaemonClient) Reply(channelID int64, body string, replyToID, threadRootID int64) (IrvcMessage, error) {
+	payload := map[string]any{
 		"channelId": channelID,
 		"body":      body,
-	}, &msg)
+	}
+	if replyToID > 0 {
+		payload["replyToId"] = replyToID
+	}
+	if threadRootID > 0 {
+		payload["threadRootId"] = threadRootID
+	}
+	var msg IrvcMessage
+	err := c.doJSON(http.MethodPost, "/reply", payload, &msg)
 	return msg, err
 }
 
@@ -121,17 +141,30 @@ func (c *DaemonClient) React(messageID int64, reaction string) (IrvcMessage, err
 	return msg, err
 }
 
-func (c *DaemonClient) Upload(channelID int64, path, caption string) (string, IrvcMessage, error) {
+func (c *DaemonClient) Upload(channelID int64, path, caption string, replyToID, threadRootID int64) (string, IrvcMessage, error) {
+	payload := map[string]any{
+		"channelId": channelID,
+		"path":      path,
+		"caption":   caption,
+	}
+	if replyToID > 0 {
+		payload["replyToId"] = replyToID
+	}
+	if threadRootID > 0 {
+		payload["threadRootId"] = threadRootID
+	}
 	var resp struct {
 		URL     string      `json:"url"`
 		Message IrvcMessage `json:"message"`
 	}
-	err := c.doJSON(http.MethodPost, "/upload", map[string]any{
-		"channelId": channelID,
-		"path":      path,
-		"caption":   caption,
-	}, &resp)
+	err := c.doJSON(http.MethodPost, "/upload", payload, &resp)
 	return resp.URL, resp.Message, err
+}
+
+func (c *DaemonClient) Approve(req ApprovalRequest) (ApprovalResult, error) {
+	var res ApprovalResult
+	err := c.doJSONWith(c.streamHTTP, http.MethodPost, "/approve", req, &res)
+	return res, err
 }
 
 func (c *DaemonClient) MarkRead(channelID int64) error {
@@ -165,22 +198,24 @@ func (c *DaemonClient) Watch(once bool, channel string, out io.Writer) error {
 	}
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	gotLine := false
 	for sc.Scan() {
+		gotLine = true
 		if _, err := fmt.Fprintln(out, sc.Text()); err != nil {
 			return err
 		}
 		if f, ok := out.(interface{ Sync() error }); ok {
 			_ = f.Sync()
 		}
-		if once {
-			return nil
-		}
 	}
 	if err := sc.Err(); err != nil {
 		return err
 	}
 	if once {
-		return fmt.Errorf("intern daemon disconnected before delivering an event")
+		if !gotLine {
+			return fmt.Errorf("intern daemon disconnected before delivering an event")
+		}
+		return nil
 	}
 	return fmt.Errorf("intern daemon disconnected")
 }

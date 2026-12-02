@@ -64,13 +64,26 @@ var mcpTools = []mcpTool{
 		},
 	},
 	{
+		Name:        "intern_thread",
+		Description: "Read a thread root message and all replies in that thread.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"message_id": map[string]any{"type": "integer", "description": "Root message id"},
+			},
+			"required": []string{"message_id"},
+		},
+	},
+	{
 		Name:        "intern_reply",
 		Description: "Send a Markdown message to an irvc channel or DM and mark the channel read.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"channel_id": map[string]any{"type": "integer", "description": "Channel or DM id"},
-				"body":       map[string]any{"type": "string", "description": "Markdown message body"},
+				"channel_id":     map[string]any{"type": "integer", "description": "Channel or DM id"},
+				"body":           map[string]any{"type": "string", "description": "Markdown message body"},
+				"reply_to_id":    map[string]any{"type": "integer", "description": "Optional message id to quote inline"},
+				"thread_root_id": map[string]any{"type": "integer", "description": "Optional root message id to post inside a thread"},
 			},
 			"required": []string{"channel_id", "body"},
 		},
@@ -93,9 +106,11 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"channel_id": map[string]any{"type": "integer", "description": "Channel or DM id"},
-				"path":       map[string]any{"type": "string", "description": "Absolute local file path"},
-				"caption":    map[string]any{"type": "string", "description": "Optional text caption"},
+				"channel_id":     map[string]any{"type": "integer", "description": "Channel or DM id"},
+				"path":           map[string]any{"type": "string", "description": "Absolute local file path"},
+				"caption":        map[string]any{"type": "string", "description": "Optional text caption"},
+				"reply_to_id":    map[string]any{"type": "integer", "description": "Optional message id to quote inline"},
+				"thread_root_id": map[string]any{"type": "integer", "description": "Optional root message id to post inside a thread"},
 			},
 			"required": []string{"channel_id", "path"},
 		},
@@ -222,13 +237,25 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 			msgs, hasMore, err = client.History(args.ChannelID, args.Limit, args.Before)
 			out = map[string]any{"messages": msgs, "hasMore": hasMore}
 		}
-	case "intern_reply":
+	case "intern_thread":
 		var args struct {
-			ChannelID int64  `json:"channel_id"`
-			Body      string `json:"body"`
+			MessageID int64 `json:"message_id"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
-			out, err = client.Reply(args.ChannelID, args.Body)
+			var root IrvcMessage
+			var replies []IrvcMessage
+			root, replies, err = client.Thread(args.MessageID)
+			out = map[string]any{"root": root, "replies": replies}
+		}
+	case "intern_reply":
+		var args struct {
+			ChannelID    int64  `json:"channel_id"`
+			Body         string `json:"body"`
+			ReplyToID    int64  `json:"reply_to_id"`
+			ThreadRootID int64  `json:"thread_root_id"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.Reply(args.ChannelID, args.Body, args.ReplyToID, args.ThreadRootID)
 		}
 	case "intern_react":
 		var args struct {
@@ -240,14 +267,16 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 		}
 	case "intern_upload":
 		var args struct {
-			ChannelID int64  `json:"channel_id"`
-			Path      string `json:"path"`
-			Caption   string `json:"caption"`
+			ChannelID    int64  `json:"channel_id"`
+			Path         string `json:"path"`
+			Caption      string `json:"caption"`
+			ReplyToID    int64  `json:"reply_to_id"`
+			ThreadRootID int64  `json:"thread_root_id"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
 			var u string
 			var msg IrvcMessage
-			u, msg, err = client.Upload(args.ChannelID, args.Path, args.Caption)
+			u, msg, err = client.Upload(args.ChannelID, args.Path, args.Caption, args.ReplyToID, args.ThreadRootID)
 			out = map[string]any{"url": u, "message": msg}
 		}
 	case "intern_mark_read":

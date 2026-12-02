@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -33,6 +34,7 @@ type DaemonStatus struct {
 	Total           int      `json:"totalEvents"`
 	Unread          int      `json:"unreadEvents"`
 	Cursor          int64    `json:"cursor"`
+	Watchers        int64    `json:"watchers"`
 	LastError       string   `json:"lastError,omitempty"`
 }
 
@@ -40,7 +42,9 @@ type Daemon struct {
 	cfg       Config
 	irvc      *IrvcClient
 	queue     *EventQueue
+	approvals *approvalHub
 	logger    *log.Logger
+	watchers  atomic.Int64
 	mu        sync.RWMutex
 	connected bool
 	self      IrvcUser
@@ -62,11 +66,12 @@ func runDaemon(cfg Config) error {
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	d := &Daemon{
-		cfg:      cfg,
-		irvc:     newIrvcClient(cfg.IrvcURL, cfg.Token),
-		queue:    q,
-		logger:   logger,
-		channels: map[int64]IrvcChannel{},
+		cfg:       cfg,
+		irvc:      newIrvcClient(cfg.IrvcURL, cfg.Token),
+		queue:     q,
+		approvals: newApprovalHub(),
+		logger:    logger,
+		channels:  map[int64]IrvcChannel{},
 	}
 
 	ln, err := listenUnix(cfg.SocketPath)
@@ -83,11 +88,13 @@ func runDaemon(cfg Config) error {
 	mux.HandleFunc("GET /watch", d.handleWatch)
 	mux.HandleFunc("GET /channels", d.handleChannels)
 	mux.HandleFunc("GET /history", d.handleHistory)
+	mux.HandleFunc("GET /thread", d.handleThread)
 	mux.HandleFunc("POST /reply", d.handleReply)
 	mux.HandleFunc("POST /react", d.handleReact)
 	mux.HandleFunc("POST /upload", d.handleUpload)
 	mux.HandleFunc("POST /read", d.handleRead)
 	mux.HandleFunc("POST /typing", d.handleTyping)
+	mux.HandleFunc("POST /approve", d.handleApprove)
 
 	srv := &http.Server{Handler: mux}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -325,12 +332,19 @@ func (d *Daemon) handleWSEvent(me IrvcUser, ev IrvcWSEvent) {
 		d.mu.Lock()
 		delete(d.channels, ev.ChannelID)
 		d.mu.Unlock()
+	case "message_edit":
+		if ev.Message != nil {
+			d.approvals.resolveByReaction(*ev.Message, d.cfg.canApprove)
+		}
 	case "message":
 		if ev.Message == nil || ev.Message.UserID == me.ID {
 			return
 		}
 		ch, ok := d.lookupChannel(ev.Message.ChannelID)
 		if !ok {
+			return
+		}
+		if d.approvals.resolveByReply(ch, *ev.Message, d.cfg.canApprove) {
 			return
 		}
 		if ch.Type == "dm" {
@@ -361,14 +375,17 @@ func (d *Daemon) enqueueMessage(kind string, ch IrvcChannel, msg IrvcMessage) {
 		return
 	}
 	ev, added, err := d.queue.Append(QueueEvent{
-		Kind:        kind,
-		ChannelID:   ch.ID,
-		ChannelType: ch.Type,
-		ChannelName: ch.Name,
-		MessageID:   msg.ID,
-		Author:      msg.Username,
-		Body:        msg.Body,
-		CreatedAt:   msg.CreatedAt,
+		Kind:         kind,
+		ChannelID:    ch.ID,
+		ChannelType:  ch.Type,
+		ChannelName:  ch.Name,
+		Scope:        d.cfg.channelScope(ch),
+		MessageID:    msg.ID,
+		ReplyToID:    msg.ReplyToID,
+		ThreadRootID: msg.ThreadRootID,
+		Author:       msg.Username,
+		Body:         msg.Body,
+		CreatedAt:    msg.CreatedAt,
 	})
 	if err != nil {
 		d.logger.Printf("enqueue error: %v", err)
@@ -403,6 +420,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	}
 	d.mu.RUnlock()
 	st.Total, st.Unread, st.Cursor = d.queue.Stats()
+	st.Watchers = d.watchers.Load()
 	writeJSON(w, http.StatusOK, st)
 }
 
@@ -414,6 +432,9 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	once := r.URL.Query().Get("once") == "1"
 	channelFilter := strings.TrimSpace(r.URL.Query().Get("channel"))
+
+	d.watchers.Add(1)
+	defer d.watchers.Add(-1)
 
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -436,9 +457,11 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return d.queue.Advance(ev.Seq)
 	}
 
-	for _, ev := range backlog {
-		if err := emit(ev); err != nil {
-			return
+	if len(backlog) > 0 {
+		for _, ev := range backlog {
+			if err := emit(ev); err != nil {
+				return
+			}
 		}
 		if once {
 			return
@@ -494,16 +517,32 @@ func (d *Daemon) handleHistory(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "hasMore": hasMore})
 }
 
+func (d *Daemon) handleThread(w http.ResponseWriter, r *http.Request) {
+	msgID, err := strconv.ParseInt(r.URL.Query().Get("message"), 10, 64)
+	if err != nil || msgID <= 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("message must be a positive integer"))
+		return
+	}
+	root, replies, err := d.irvc.Thread(msgID)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"root": root, "replies": replies})
+}
+
 func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ChannelID int64  `json:"channelId"`
-		Body      string `json:"body"`
+		ChannelID    int64  `json:"channelId"`
+		Body         string `json:"body"`
+		ReplyToID    int64  `json:"replyToId,omitempty"`
+		ThreadRootID int64  `json:"threadRootId,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChannelID <= 0 || strings.TrimSpace(req.Body) == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("channelId and body are required"))
 		return
 	}
-	msg, err := d.irvc.SendMessage(req.ChannelID, req.Body)
+	msg, err := d.irvc.SendMessage(req.ChannelID, req.Body, req.ReplyToID, req.ThreadRootID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
@@ -531,9 +570,11 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ChannelID int64  `json:"channelId"`
-		Path      string `json:"path"`
-		Caption   string `json:"caption"`
+		ChannelID    int64  `json:"channelId"`
+		Path         string `json:"path"`
+		Caption      string `json:"caption"`
+		ReplyToID    int64  `json:"replyToId,omitempty"`
+		ThreadRootID int64  `json:"threadRootId,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ChannelID <= 0 || strings.TrimSpace(req.Path) == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("channelId and path are required"))
@@ -548,7 +589,7 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if caption := strings.TrimSpace(req.Caption); caption != "" {
 		body = caption + "\n" + body
 	}
-	msg, err := d.irvc.SendMessage(req.ChannelID, body)
+	msg, err := d.irvc.SendMessage(req.ChannelID, body, req.ReplyToID, req.ThreadRootID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return

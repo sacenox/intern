@@ -16,17 +16,24 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon                                      connect to irvc and serve local Unix socket
-  watch [--once] [--channel <id|name>]        stream incoming chat events, one line per event
-  mcp                                         run the stdio MCP server
-  status                                      print daemon status as JSON
-  channels                                    list channels and DMs
-  history <channel_id> [--limit N]            print recent messages in a channel or DM
-  reply <channel_id> <message...>             send a message and mark the channel read
-  react <message_id> <+1|-1|heart|laugh>      toggle a reaction on a message
-  upload <channel_id> <file> [caption...]     upload media and post it in a channel or DM
-  read <channel_id>                           mark a channel or DM as read
-  typing <channel_id>                         send a typing indicator
+  daemon                                                connect to irvc and serve local Unix socket
+  watch [--once] [--channel <id|name>]                  stream incoming chat events, one line per event
+  mcp                                                   run the stdio MCP server
+  status                                                print daemon status as JSON
+  channels                                              list channels and DMs
+  history <channel_id> [--limit N] [--before ID]        print recent messages in a channel or DM
+  thread <message_id>                                   print a thread root and its replies
+  reply <channel_id> [--reply-to ID] [--thread ID] ...  send a message and mark the channel read
+  react <message_id> <+1|-1|heart|laugh>                toggle a reaction on a message
+  upload <channel_id> [--reply-to ID] [--thread ID] <file> [caption...]
+                                                        upload media and post it in a channel or DM
+  read <channel_id>                                     mark a channel or DM as read
+  typing <channel_id>                                   send a typing indicator
+  approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] [--tool NAME] <command...>
+                                                        request approval in chat (exit 0=ok, 2=deny, 3=timeout)
+  hook pre-tool [--all] [--timeout SEC] [--channel TARGET] [--allow-decision allow|auto_approve]
+                                                        handle a PreToolUse lifecycle hook on stdin/stdout
+  hook stop                                             handle a Stop lifecycle hook on stdin/stdout
 
 Global flags:
   --config PATH       config file path (default: $XDG_CONFIG_HOME/intern/config.json)
@@ -39,9 +46,22 @@ Environment:
   INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)
 `
 
+type exitError struct {
+	code int
+	msg  string
+}
+
+func (e exitError) Error() string { return e.msg }
+
 func main() {
 	if err := runCLI(os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+		if err.Error() != "" {
+			fmt.Fprintln(os.Stderr, err)
+		}
+		var ee exitError
+		if errors.As(err, &ee) {
+			os.Exit(ee.code)
+		}
 		os.Exit(1)
 	}
 }
@@ -100,7 +120,7 @@ func runCLI(args []string) error {
 			return err
 		}
 		for _, ch := range chs {
-			fmt.Printf("%d\t%s\t%s\tunread=%d\n", ch.ID, ch.Type, ch.Name, ch.Unread)
+			fmt.Printf("%d\t%s\t%s\tscope=%s\tunread=%d\n", ch.ID, ch.Type, ch.Name, cfg.channelScope(ch), ch.Unread)
 		}
 		return nil
 	case "history":
@@ -122,18 +142,45 @@ func runCLI(args []string) error {
 			return err
 		}
 		for _, m := range msgs {
-			fmt.Printf("%d\t%s\t%s\n", m.ID, m.Username, strings.ReplaceAll(m.Body, "\n", `\n`))
+			printMessageLine(m)
+		}
+		return nil
+	case "thread":
+		if len(rest) != 2 {
+			return errors.New("usage: intern thread <message_id>")
+		}
+		msgID, err := parseID(rest[1], "message_id")
+		if err != nil {
+			return err
+		}
+		root, replies, err := client.Thread(msgID)
+		if err != nil {
+			return err
+		}
+		printMessageLine(root)
+		for _, m := range replies {
+			printMessageLine(m)
 		}
 		return nil
 	case "reply":
 		if len(rest) < 3 {
-			return errors.New("usage: intern reply <channel_id> <message...>")
+			return errors.New("usage: intern reply <channel_id> [--reply-to ID] [--thread ID] <message...>")
 		}
 		chID, err := parseID(rest[1], "channel_id")
 		if err != nil {
 			return err
 		}
-		msg, err := client.Reply(chID, strings.Join(rest[2:], " "))
+		rfs := flag.NewFlagSet("intern reply", flag.ContinueOnError)
+		replyTo := rfs.Int64("reply-to", 0, "")
+		threadRoot := rfs.Int64("thread", 0, "")
+		if err := rfs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		body := strings.Join(rfs.Args(), " ")
+		if strings.TrimSpace(body) == "" {
+			return errors.New("usage: intern reply <channel_id> [--reply-to ID] [--thread ID] <message...>")
+		}
+		msg, err := client.Reply(chID, body, *replyTo, *threadRoot)
 		if err != nil {
 			return err
 		}
@@ -154,17 +201,27 @@ func runCLI(args []string) error {
 		return nil
 	case "upload":
 		if len(rest) < 3 {
-			return errors.New("usage: intern upload <channel_id> <file> [caption...]")
+			return errors.New("usage: intern upload <channel_id> [--reply-to ID] [--thread ID] <file> [caption...]")
 		}
 		chID, err := parseID(rest[1], "channel_id")
 		if err != nil {
 			return err
 		}
-		caption := ""
-		if len(rest) > 3 {
-			caption = strings.Join(rest[3:], " ")
+		ufs := flag.NewFlagSet("intern upload", flag.ContinueOnError)
+		replyTo := ufs.Int64("reply-to", 0, "")
+		threadRoot := ufs.Int64("thread", 0, "")
+		if err := ufs.Parse(rest[2:]); err != nil {
+			return err
 		}
-		u, msg, err := client.Upload(chID, rest[2], caption)
+		uArgs := ufs.Args()
+		if len(uArgs) < 1 {
+			return errors.New("usage: intern upload <channel_id> [--reply-to ID] [--thread ID] <file> [caption...]")
+		}
+		caption := ""
+		if len(uArgs) > 1 {
+			caption = strings.Join(uArgs[1:], " ")
+		}
+		u, msg, err := client.Upload(chID, uArgs[0], caption, *replyTo, *threadRoot)
 		if err != nil {
 			return err
 		}
@@ -188,9 +245,85 @@ func runCLI(args []string) error {
 			return err
 		}
 		return client.Typing(chID)
+	case "approve":
+		afs := flag.NewFlagSet("intern approve", flag.ContinueOnError)
+		channel := afs.String("channel", "", "")
+		timeoutSec := afs.Int("timeout", 0, "")
+		cwd := afs.String("cwd", "", "")
+		reason := afs.String("reason", "", "")
+		tool := afs.String("tool", "run_command", "")
+		if err := afs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		cmd := strings.Join(afs.Args(), " ")
+		if strings.TrimSpace(cmd) == "" {
+			return errors.New("usage: intern approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] <command...>")
+		}
+		res, err := client.Approve(ApprovalRequest{
+			Command:    cmd,
+			Tool:       *tool,
+			Reason:     *reason,
+			Cwd:        *cwd,
+			Channel:    *channel,
+			TimeoutSec: *timeoutSec,
+		})
+		if err != nil {
+			return err
+		}
+		if err := printJSON(res); err != nil {
+			return err
+		}
+		switch res.Status {
+		case "approved":
+			return nil
+		case "denied":
+			return exitError{code: 2}
+		default:
+			return exitError{code: 3}
+		}
+	case "hook":
+		if len(rest) < 2 {
+			return errors.New("usage: intern hook <pre-tool|stop> [flags]")
+		}
+		switch rest[1] {
+		case "pre-tool":
+			hfs := flag.NewFlagSet("intern hook pre-tool", flag.ContinueOnError)
+			var opts preToolHookOpts
+			hfs.BoolVar(&opts.All, "all", false, "")
+			hfs.IntVar(&opts.TimeoutSec, "timeout", 0, "")
+			hfs.StringVar(&opts.Channel, "channel", "", "")
+			hfs.StringVar(&opts.AllowDecision, "allow-decision", "allow", "")
+			if err := hfs.Parse(rest[2:]); err != nil {
+				return err
+			}
+			return runPreToolHook(client, opts, os.Stdin, os.Stdout)
+		case "stop":
+			return runStopHook(client, os.Stdin, os.Stdout)
+		default:
+			return fmt.Errorf("unknown hook %q: expected pre-tool or stop", rest[1])
+		}
 	default:
 		return fmt.Errorf("unknown command %q: run intern --help", rest[0])
 	}
+}
+
+func printMessageLine(m IrvcMessage) {
+	var meta []string
+	if m.ReplyToID > 0 {
+		meta = append(meta, fmt.Sprintf("reply_to=%d", m.ReplyToID))
+	}
+	if m.ThreadRootID > 0 {
+		meta = append(meta, fmt.Sprintf("thread=%d", m.ThreadRootID))
+	}
+	if m.ThreadCount > 0 {
+		meta = append(meta, fmt.Sprintf("replies=%d", m.ThreadCount))
+	}
+	body := strings.ReplaceAll(m.Body, "\n", `\n`)
+	if len(meta) > 0 {
+		fmt.Printf("%d\t%s\t[%s]\t%s\n", m.ID, m.Username, strings.Join(meta, " "), body)
+		return
+	}
+	fmt.Printf("%d\t%s\t%s\n", m.ID, m.Username, body)
 }
 
 func parseID(raw, name string) (int64, error) {
