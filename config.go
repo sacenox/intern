@@ -1,0 +1,145 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type Config struct {
+	IrvcURL         string   `json:"irvc_url"`
+	ReposDir        string   `json:"repos_dir"`
+	SocketPath      string   `json:"socket_path"`
+	StateDir        string   `json:"state_dir"`
+	AllowedChannels []string `json:"allowed_channels,omitempty"`
+	AllowedDMUsers  []string `json:"allowed_dm_users,omitempty"`
+	Token           string   `json:"-"`
+}
+
+func configDir() string {
+	if v := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); v != "" {
+		return filepath.Join(v, "intern")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "intern")
+}
+
+func defaultStateDir() string {
+	if v := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); v != "" {
+		return filepath.Join(v, "intern")
+	}
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "state", "intern")
+}
+
+func defaultSocketPath() string {
+	if v := strings.TrimSpace(os.Getenv("XDG_RUNTIME_DIR")); v != "" {
+		return filepath.Join(v, "intern.sock")
+	}
+	return filepath.Join(defaultStateDir(), "intern.sock")
+}
+
+func defaultConfigPath() string {
+	return filepath.Join(configDir(), "config.json")
+}
+
+func loadConfig(path string, overrides Config) (Config, error) {
+	cfg := Config{
+		SocketPath: defaultSocketPath(),
+		StateDir:   defaultStateDir(),
+	}
+	if path == "" {
+		path = strings.TrimSpace(os.Getenv("INTERN_CONFIG"))
+	}
+	if path == "" {
+		path = defaultConfigPath()
+	}
+	if data, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(data, &cfg); err != nil {
+			return Config{}, fmt.Errorf("parse config %s: %w", path, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Config{}, fmt.Errorf("read config %s: %w", path, err)
+	}
+
+	if v := strings.TrimSpace(os.Getenv("INTERN_IRVC_URL")); v != "" {
+		cfg.IrvcURL = v
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_REPOS_DIR")); v != "" {
+		cfg.ReposDir = v
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_SOCKET")); v != "" {
+		cfg.SocketPath = v
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_STATE_DIR")); v != "" {
+		cfg.StateDir = v
+	}
+	if v, ok := os.LookupEnv("INTERN_ALLOWED_CHANNELS"); ok {
+		cfg.AllowedChannels = splitCSV(v)
+	}
+	if v, ok := os.LookupEnv("INTERN_ALLOWED_DM_USERS"); ok {
+		cfg.AllowedDMUsers = splitCSV(v)
+	}
+	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
+
+	if overrides.IrvcURL != "" {
+		cfg.IrvcURL = overrides.IrvcURL
+	}
+	if overrides.ReposDir != "" {
+		cfg.ReposDir = overrides.ReposDir
+	}
+	if overrides.SocketPath != "" {
+		cfg.SocketPath = overrides.SocketPath
+	}
+	if overrides.StateDir != "" {
+		cfg.StateDir = overrides.StateDir
+	}
+
+	cfg.IrvcURL = strings.TrimRight(strings.TrimSpace(cfg.IrvcURL), "/")
+	if cfg.SocketPath == "" {
+		cfg.SocketPath = defaultSocketPath()
+	}
+	if cfg.StateDir == "" {
+		cfg.StateDir = defaultStateDir()
+	}
+	return cfg, nil
+}
+
+func splitCSV(raw string) []string {
+	out := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (c Config) allowsEvent(kind string, ch IrvcChannel, author string) bool {
+	if kind == "dm" || ch.Type == "dm" {
+		if c.AllowedDMUsers == nil {
+			return true
+		}
+		for _, u := range c.AllowedDMUsers {
+			if strings.EqualFold(u, author) {
+				return true
+			}
+		}
+		return false
+	}
+	if c.AllowedChannels == nil {
+		return true
+	}
+	idStr := strconv.FormatInt(ch.ID, 10)
+	for _, allowed := range c.AllowedChannels {
+		trimmed := strings.TrimPrefix(allowed, "#")
+		if trimmed == idStr || strings.EqualFold(trimmed, ch.Name) {
+			return true
+		}
+	}
+	return false
+}

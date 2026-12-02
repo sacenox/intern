@@ -1,0 +1,206 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+type QueueEvent struct {
+	Seq         int64  `json:"seq"`
+	Kind        string `json:"kind"`
+	ChannelID   int64  `json:"channelId"`
+	ChannelType string `json:"channelType"`
+	ChannelName string `json:"channelName"`
+	MessageID   int64  `json:"messageId"`
+	Author      string `json:"author"`
+	Body        string `json:"body"`
+	CreatedAt   int64  `json:"createdAt"`
+}
+
+type EventQueue struct {
+	mu          sync.Mutex
+	eventsPath  string
+	cursorPath  string
+	events      []QueueEvent
+	seenMsgIDs  map[int64]bool
+	cursor      int64
+	subscribers map[chan QueueEvent]struct{}
+}
+
+func openEventQueue(stateDir string) (*EventQueue, error) {
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create state dir %s: %w", stateDir, err)
+	}
+	q := &EventQueue{
+		eventsPath:  filepath.Join(stateDir, "events.jsonl"),
+		cursorPath:  filepath.Join(stateDir, "cursor"),
+		seenMsgIDs:  map[int64]bool{},
+		subscribers: map[chan QueueEvent]struct{}{},
+	}
+	if err := q.load(); err != nil {
+		return nil, err
+	}
+	return q, nil
+}
+
+func (q *EventQueue) load() error {
+	if f, err := os.Open(q.eventsPath); err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" {
+				continue
+			}
+			var ev QueueEvent
+			if err := json.Unmarshal([]byte(line), &ev); err != nil {
+				return fmt.Errorf("parse %s: %w", q.eventsPath, err)
+			}
+			q.events = append(q.events, ev)
+			q.seenMsgIDs[ev.MessageID] = true
+		}
+		if err := sc.Err(); err != nil {
+			return fmt.Errorf("scan %s: %w", q.eventsPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("open %s: %w", q.eventsPath, err)
+	}
+
+	if raw, err := os.ReadFile(q.cursorPath); err == nil {
+		val := strings.TrimSpace(string(raw))
+		if val != "" {
+			n, err := strconv.ParseInt(val, 10, 64)
+			if err != nil {
+				return fmt.Errorf("parse %s: %w", q.cursorPath, err)
+			}
+			q.cursor = n
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read %s: %w", q.cursorPath, err)
+	}
+	return nil
+}
+
+func (q *EventQueue) Append(ev QueueEvent) (QueueEvent, bool, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.seenMsgIDs[ev.MessageID] {
+		return QueueEvent{}, false, nil
+	}
+	ev.Seq = int64(len(q.events)) + 1
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return QueueEvent{}, false, err
+	}
+	raw = append(raw, '\n')
+	f, err := os.OpenFile(q.eventsPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return QueueEvent{}, false, fmt.Errorf("open %s: %w", q.eventsPath, err)
+	}
+	if _, err := f.Write(raw); err != nil {
+		f.Close()
+		return QueueEvent{}, false, fmt.Errorf("write %s: %w", q.eventsPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return QueueEvent{}, false, fmt.Errorf("sync %s: %w", q.eventsPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return QueueEvent{}, false, fmt.Errorf("close %s: %w", q.eventsPath, err)
+	}
+	q.events = append(q.events, ev)
+	q.seenMsgIDs[ev.MessageID] = true
+	for ch := range q.subscribers {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+	return ev, true, nil
+}
+
+func (q *EventQueue) Advance(seq int64) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if seq <= q.cursor {
+		return nil
+	}
+	tmp := q.cursorPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(seq, 10)+"\n"), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, q.cursorPath); err != nil {
+		return err
+	}
+	q.cursor = seq
+	return nil
+}
+
+func (q *EventQueue) BacklogAndSubscribe(channelFilter string) ([]QueueEvent, chan QueueEvent, func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var backlog []QueueEvent
+	for _, ev := range q.events {
+		if ev.Seq > q.cursor && matchesChannel(ev, channelFilter) {
+			backlog = append(backlog, ev)
+		}
+	}
+	ch := make(chan QueueEvent, 64)
+	q.subscribers[ch] = struct{}{}
+	unsub := func() {
+		q.mu.Lock()
+		delete(q.subscribers, ch)
+		q.mu.Unlock()
+	}
+	return backlog, ch, unsub
+}
+
+func (q *EventQueue) Stats() (total int, unread int, cursor int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	total = len(q.events)
+	cursor = q.cursor
+	for _, ev := range q.events {
+		if ev.Seq > q.cursor {
+			unread++
+		}
+	}
+	return total, unread, cursor
+}
+
+func matchesChannel(ev QueueEvent, filter string) bool {
+	if filter == "" {
+		return true
+	}
+	if strconv.FormatInt(ev.ChannelID, 10) == filter {
+		return true
+	}
+	return strings.EqualFold(ev.ChannelName, strings.TrimPrefix(filter, "#"))
+}
+
+func formatWatchLine(ev QueueEvent) string {
+	body := quoteSingleLine(ev.Body, 200)
+	by := quoteSingleLine(ev.Author, 60)
+	chName := quoteSingleLine(ev.ChannelName, 60)
+	return fmt.Sprintf("EVENT %s #%d channel=%d(%s) msg=%d by=%s %s",
+		ev.Kind, ev.Seq, ev.ChannelID, chName, ev.MessageID, by, body)
+}
+
+func quoteSingleLine(raw string, maxChars int) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(collapsed)
+	if len(runes) > maxChars {
+		collapsed = string(runes[:maxChars]) + "..."
+	}
+	collapsed = strings.ReplaceAll(collapsed, `\`, `\\`)
+	collapsed = strings.ReplaceAll(collapsed, `"`, `\"`)
+	return `"` + collapsed + `"`
+}

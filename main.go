@@ -1,0 +1,208 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const rootUsage = `intern - headless chat bridge and MCP sidecar for coding agents
+
+Usage:
+  intern [global flags] <command> [args]
+
+Commands:
+  daemon                                      connect to irvc and serve local Unix socket
+  watch [--once] [--channel <id|name>]        stream incoming chat events, one line per event
+  mcp                                         run the stdio MCP server
+  status                                      print daemon status as JSON
+  channels                                    list channels and DMs
+  history <channel_id> [--limit N]            print recent messages in a channel or DM
+  reply <channel_id> <message...>             send a message and mark the channel read
+  react <message_id> <+1|-1|heart|laugh>      toggle a reaction on a message
+  upload <channel_id> <file> [caption...]     upload media and post it in a channel or DM
+  read <channel_id>                           mark a channel or DM as read
+  typing <channel_id>                         send a typing indicator
+
+Global flags:
+  --config PATH       config file path (default: $XDG_CONFIG_HOME/intern/config.json)
+  --irvc-url URL      irvc server URL (env: INTERN_IRVC_URL)
+  --repos-dir PATH    root folder holding repositories (env: INTERN_REPOS_DIR)
+  --socket PATH       daemon Unix socket path (env: INTERN_SOCKET)
+  --state-dir PATH    state directory for queue and cursor (env: INTERN_STATE_DIR)
+
+Environment:
+  INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)
+`
+
+func main() {
+	if err := runCLI(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func runCLI(args []string) error {
+	var configPath string
+	var overrides Config
+	fs := flag.NewFlagSet("intern", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, rootUsage) }
+	fs.StringVar(&configPath, "config", "", "")
+	fs.StringVar(&overrides.IrvcURL, "irvc-url", "", "")
+	fs.StringVar(&overrides.ReposDir, "repos-dir", "", "")
+	fs.StringVar(&overrides.SocketPath, "socket", "", "")
+	fs.StringVar(&overrides.StateDir, "state-dir", "", "")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) == 0 {
+		fmt.Fprint(os.Stderr, rootUsage)
+		return nil
+	}
+
+	cfg, err := loadConfig(configPath, overrides)
+	if err != nil {
+		return err
+	}
+	client := newDaemonClient(cfg.SocketPath)
+
+	switch rest[0] {
+	case "daemon":
+		return runDaemon(cfg)
+	case "watch":
+		wfs := flag.NewFlagSet("intern watch", flag.ContinueOnError)
+		once := wfs.Bool("once", false, "")
+		channel := wfs.String("channel", "", "")
+		if err := wfs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		return client.Watch(*once, *channel, os.Stdout)
+	case "mcp":
+		return runMCP(client, os.Stdin, os.Stdout)
+	case "status":
+		st, err := client.Status()
+		if err != nil {
+			return err
+		}
+		return printJSON(st)
+	case "channels":
+		chs, err := client.Channels()
+		if err != nil {
+			return err
+		}
+		for _, ch := range chs {
+			fmt.Printf("%d\t%s\t%s\tunread=%d\n", ch.ID, ch.Type, ch.Name, ch.Unread)
+		}
+		return nil
+	case "history":
+		if len(rest) < 2 {
+			return errors.New("usage: intern history <channel_id> [--limit N] [--before ID]")
+		}
+		chID, err := parseID(rest[1], "channel_id")
+		if err != nil {
+			return err
+		}
+		hfs := flag.NewFlagSet("intern history", flag.ContinueOnError)
+		limit := hfs.Int("limit", 30, "")
+		before := hfs.Int64("before", 0, "")
+		if err := hfs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		msgs, _, err := client.History(chID, *limit, *before)
+		if err != nil {
+			return err
+		}
+		for _, m := range msgs {
+			fmt.Printf("%d\t%s\t%s\n", m.ID, m.Username, strings.ReplaceAll(m.Body, "\n", `\n`))
+		}
+		return nil
+	case "reply":
+		if len(rest) < 3 {
+			return errors.New("usage: intern reply <channel_id> <message...>")
+		}
+		chID, err := parseID(rest[1], "channel_id")
+		if err != nil {
+			return err
+		}
+		msg, err := client.Reply(chID, strings.Join(rest[2:], " "))
+		if err != nil {
+			return err
+		}
+		fmt.Printf("sent msg=%d channel=%d\n", msg.ID, msg.ChannelID)
+		return nil
+	case "react":
+		if len(rest) != 3 {
+			return errors.New("usage: intern react <message_id> <+1|-1|heart|laugh>")
+		}
+		msgID, err := parseID(rest[1], "message_id")
+		if err != nil {
+			return err
+		}
+		if _, err := client.React(msgID, rest[2]); err != nil {
+			return err
+		}
+		fmt.Printf("reacted %s on msg=%d\n", rest[2], msgID)
+		return nil
+	case "upload":
+		if len(rest) < 3 {
+			return errors.New("usage: intern upload <channel_id> <file> [caption...]")
+		}
+		chID, err := parseID(rest[1], "channel_id")
+		if err != nil {
+			return err
+		}
+		caption := ""
+		if len(rest) > 3 {
+			caption = strings.Join(rest[3:], " ")
+		}
+		u, msg, err := client.Upload(chID, rest[2], caption)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("uploaded %s msg=%d channel=%d\n", u, msg.ID, msg.ChannelID)
+		return nil
+	case "read":
+		if len(rest) != 2 {
+			return errors.New("usage: intern read <channel_id>")
+		}
+		chID, err := parseID(rest[1], "channel_id")
+		if err != nil {
+			return err
+		}
+		return client.MarkRead(chID)
+	case "typing":
+		if len(rest) != 2 {
+			return errors.New("usage: intern typing <channel_id>")
+		}
+		chID, err := parseID(rest[1], "channel_id")
+		if err != nil {
+			return err
+		}
+		return client.Typing(chID)
+	default:
+		return fmt.Errorf("unknown command %q: run intern --help", rest[0])
+	}
+}
+
+func parseID(raw, name string) (int64, error) {
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer, got %q", name, raw)
+	}
+	return id, nil
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
