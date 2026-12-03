@@ -70,18 +70,28 @@ func (h *approvalHub) resolveByReaction(msg IrvcMessage, canApprove func(string)
 		return false
 	}
 	var status, by string
-	for _, u := range msg.Reactions["+1"] {
-		if canApprove(u) {
-			status = "approved"
-			by = u
+	for _, key := range []string{"+1", "👍"} {
+		for _, u := range msg.Reactions[key] {
+			if canApprove(u) {
+				status = "approved"
+				by = u
+				break
+			}
+		}
+		if status != "" {
 			break
 		}
 	}
 	if status == "" {
-		for _, u := range msg.Reactions["-1"] {
-			if canApprove(u) {
-				status = "denied"
-				by = u
+		for _, key := range []string{"-1", "👎"} {
+			for _, u := range msg.Reactions[key] {
+				if canApprove(u) {
+					status = "denied"
+					by = u
+					break
+				}
+			}
+			if status != "" {
 				break
 			}
 		}

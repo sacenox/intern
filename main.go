@@ -288,7 +288,10 @@ func runCLI(args []string) error {
 		switch rest[1] {
 		case "pre-tool":
 			hfs := flag.NewFlagSet("intern hook pre-tool", flag.ContinueOnError)
-			var opts preToolHookOpts
+			opts := preToolHookOpts{
+				Allow: cfg.ApprovalAllow,
+				Ask:   cfg.ApprovalAsk,
+			}
 			hfs.BoolVar(&opts.All, "all", false, "")
 			hfs.IntVar(&opts.TimeoutSec, "timeout", 0, "")
 			hfs.StringVar(&opts.Channel, "channel", "", "")

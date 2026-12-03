@@ -8,3 +8,4 @@ Unbuilt ideas for `intern`, collected as we use it.
 - **Tool-routing and permission boundaries.** Keep external credentials in `intern daemon` (or a local egress proxy) and reject disallowed actions (such as self-approving a PR or bypassing the guarded PR tool with raw `gh pr create`), returning a clear error telling the agent which `intern` tool to call instead.
 - **Workspace routing.** Map known repositories to configured local paths or isolated worktrees so a generalist intern works in the right checkout without colliding across concurrent tasks.
 - **Automatic visual QA.** Detect UI changes before opening a PR and enforce capturing desktop and mobile screenshots to attach to both the PR description and the chat thread.
+- **Channel-member approvals.** Add an option (or per-channel policy) allowing any member of an allowed channel to approve or deny a command posted in that channel, rather than restricting approvals only to `approval_users`.

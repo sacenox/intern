@@ -38,6 +38,8 @@ type preToolHookOpts struct {
 	TimeoutSec    int
 	Channel       string
 	AllowDecision string
+	Allow         []string
+	Ask           []string
 }
 
 func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, out io.Writer) error {
@@ -63,6 +65,9 @@ func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, ou
 	cmd := extractCommandString(args)
 	if cmd == "" {
 		cmd = string(input.ToolCall.Args)
+	}
+	if commandAutoAllowed(cmd, opts.Allow, opts.Ask) {
+		return encodeHookJSON(out, allowHookOutput(opts.AllowDecision, "Allowed by intern approval_allow rule", cmd))
 	}
 	summary, _ := args["toolSummary"].(string)
 
@@ -91,18 +96,7 @@ func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, ou
 
 	switch res.Status {
 	case "approved":
-		decision := strings.TrimSpace(opts.AllowDecision)
-		if decision == "" {
-			decision = "allow"
-		}
-		reply := preToolHookOutput{
-			Decision: decision,
-			Reason:   fmt.Sprintf("Approved in chat by @%s", res.By),
-		}
-		if singleLine := strings.TrimSpace(cmd); singleLine != "" && !strings.ContainsAny(singleLine, "\r\n)") {
-			reply.PermissionOverrides = []string{fmt.Sprintf("command(%s)", singleLine)}
-		}
-		return encodeHookJSON(out, reply)
+		return encodeHookJSON(out, allowHookOutput(opts.AllowDecision, fmt.Sprintf("Approved in chat by @%s", res.By), cmd))
 	case "denied":
 		return encodeHookJSON(out, preToolHookOutput{
 			Decision: "deny",
@@ -136,6 +130,21 @@ func runStopHook(client *DaemonClient, in io.Reader, out io.Writer) error {
 		Decision: "continue",
 		Reason:   "No active intern watch process. Start intern watch --once in the background before ending your turn.",
 	})
+}
+
+func allowHookOutput(allowDecision, reason, cmd string) preToolHookOutput {
+	decision := strings.TrimSpace(allowDecision)
+	if decision == "" {
+		decision = "allow"
+	}
+	reply := preToolHookOutput{
+		Decision: decision,
+		Reason:   reason,
+	}
+	if singleLine := strings.TrimSpace(cmd); singleLine != "" && !strings.ContainsAny(singleLine, "\r\n)") {
+		reply.PermissionOverrides = []string{fmt.Sprintf("command(%s)", singleLine)}
+	}
+	return reply
 }
 
 func extractCommandString(args map[string]any) string {

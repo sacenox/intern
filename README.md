@@ -97,6 +97,8 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `approval_routing` | `INTERN_APPROVAL_ROUTING` | none | Approval target routing: `active` (default, active channel/thread with DM fallback) or `dm` |
 | `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Fallback DM username or channel ID for `intern approve` (defaults to first approver DM) |
 | `approval_users` | `INTERN_APPROVAL_USERS` | none | Usernames authorized to approve commands (defaults to `allowed_dm_users`) |
+| `approval_allow` | `INTERN_APPROVAL_ALLOW` | none | Command prefixes or `*` globs auto-allowed by `intern hook pre-tool` without prompting in chat |
+| `approval_ask` | `INTERN_APPROVAL_ASK` | none | Command prefixes or `*` globs that always prompt in chat (overrides `approval_allow`) |
 | `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
 | none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |
 

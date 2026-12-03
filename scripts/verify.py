@@ -264,7 +264,7 @@ def main():
                 {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "intern_channels", "arguments": {}}},
                 {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "intern_history", "arguments": {"channel_id": 1, "limit": 5}}},
                 {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "intern_thread", "arguments": {"message_id": mention_msg["id"]}}},
-                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "intern_react", "arguments": {"message_id": mention_msg["id"], "reaction": "+1"}}},
+                {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "intern_react", "arguments": {"message_id": mention_msg["id"], "reaction": "👍"}}},
                 {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "intern_reply", "arguments": {"channel_id": 1, "body": "on it", "reply_to_id": mention_msg["id"]}}},
                 {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "intern_upload", "arguments": {"channel_id": dm_id, "path": png_path, "caption": "proof"}}},
                 {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "intern_typing", "arguments": {"channel_id": 1}}},
@@ -314,7 +314,7 @@ def main():
                 return None
 
             app_msg = wait_for(find_approval_msg, desc="approval prompt routed to active channel thread")
-            json_req("POST", f"{irvc_url}/api/messages/{app_msg['id']}/reactions", {"reaction": "+1"}, headers=human_hdrs)
+            json_req("POST", f"{irvc_url}/api/messages/{app_msg['id']}/reactions", {"reaction": "👍"}, headers=human_hdrs)
             th.join(timeout=5)
             assert not th.is_alive(), "hook pre-tool did not finish after +1 reaction"
             assert hook_result["out"]["decision"] == "allow", hook_result

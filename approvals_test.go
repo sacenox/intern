@@ -215,3 +215,43 @@ func TestActiveApprovalRoutingAndFallback(t *testing.T) {
 		t.Fatalf("expected DM when approval_routing=dm: ch=%+v thread=%d err=%v", ch, threadID, err)
 	}
 }
+
+func TestCommandAutoAllowAndAskPrecedence(t *testing.T) {
+	allow := []string{"gh pr view", "gh issue view", "python3 /tmp/*", "git *"}
+	ask := []string{"git * push*", "gh pr merge*"}
+
+	cases := []struct {
+		cmd  string
+		want bool
+	}{
+		{"gh pr view 19", true},
+		{"gh pr view", true},
+		{"gh pr viewer", false},
+		{"python3 /tmp/qa/run.py", true},
+		{"git -C /repo status", true},
+		{"git -C /repo push origin main", false},
+		{"gh pr merge 19", false},
+		{"ssh host uptime", false},
+	}
+	for _, tc := range cases {
+		if got := commandAutoAllowed(tc.cmd, allow, ask); got != tc.want {
+			t.Errorf("commandAutoAllowed(%q): got %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+	if !commandAutoAllowed("anything here", []string{"*"}, nil) {
+		t.Fatal("wildcard * should allow all commands")
+	}
+	if commandAutoAllowed("ssh prod", []string{"*"}, []string{"ssh *"}) {
+		t.Fatal("approval_ask should override wildcard *")
+	}
+
+	var out bytes.Buffer
+	unsandboxed := `{"toolCall":{"name":"run_command","args":{"CommandLine":"python3 /tmp/qa.py","BypassSandbox":true}}}`
+	if err := runPreToolHook(nil, preToolHookOpts{Allow: allow, Ask: ask}, strings.NewReader(unsandboxed), &out); err != nil {
+		t.Fatalf("auto-allowed pre-tool: %v", err)
+	}
+	var got preToolHookOutput
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Decision != "allow" || len(got.PermissionOverrides) != 1 {
+		t.Fatalf("expected immediate allow without daemon: %+v (%v)", got, err)
+	}
+}

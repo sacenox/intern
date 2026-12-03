@@ -21,6 +21,8 @@ type Config struct {
 	ApprovalChannel    string            `json:"approval_channel,omitempty"`
 	ApprovalRouting    string            `json:"approval_routing,omitempty"`
 	ApprovalUsers      []string          `json:"approval_users,omitempty"`
+	ApprovalAllow      []string          `json:"approval_allow,omitempty"`
+	ApprovalAsk        []string          `json:"approval_ask,omitempty"`
 	ApprovalTimeoutSec int               `json:"approval_timeout_sec,omitempty"`
 	Token              string            `json:"-"`
 }
@@ -97,6 +99,12 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if v, ok := os.LookupEnv("INTERN_APPROVAL_USERS"); ok {
 		cfg.ApprovalUsers = splitCSV(v)
+	}
+	if v, ok := os.LookupEnv("INTERN_APPROVAL_ALLOW"); ok {
+		cfg.ApprovalAllow = splitCSV(v)
+	}
+	if v, ok := os.LookupEnv("INTERN_APPROVAL_ASK"); ok {
+		cfg.ApprovalAsk = splitCSV(v)
 	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_TIMEOUT_SEC")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -204,4 +212,61 @@ func (c Config) canApprove(username string) bool {
 		}
 	}
 	return false
+}
+
+func commandAutoAllowed(cmd string, allow, ask []string) bool {
+	cmd = strings.TrimSpace(cmd)
+	if cmd == "" {
+		return false
+	}
+	for _, pat := range ask {
+		if matchesCommandPattern(cmd, pat) {
+			return false
+		}
+	}
+	for _, pat := range allow {
+		if matchesCommandPattern(cmd, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesCommandPattern(cmd, pattern string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if pattern == "*" {
+		return true
+	}
+	if strings.Contains(pattern, "*") {
+		return matchGlob(pattern, cmd)
+	}
+	return cmd == pattern || strings.HasPrefix(cmd, pattern+" ")
+}
+
+func matchGlob(pattern, text string) bool {
+	p, t := 0, 0
+	starIdx, matchIdx := -1, 0
+	for t < len(text) {
+		if p < len(pattern) && pattern[p] == text[t] {
+			p++
+			t++
+		} else if p < len(pattern) && pattern[p] == '*' {
+			starIdx = p
+			matchIdx = t
+			p++
+		} else if starIdx != -1 {
+			p = starIdx + 1
+			matchIdx++
+			t = matchIdx
+		} else {
+			return false
+		}
+	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
+	}
+	return p == len(pattern)
 }
