@@ -8,7 +8,7 @@ Headless chat bridge and MCP sidecar that lets any coding agent act as a general
 
 - `intern daemon` holds `INTERN_IRVC_TOKEN`, stays connected to `irvc` over `/api/ws`, catches up unread DMs and direct `@intern` mentions on start and reconnect, appends each event to `$XDG_STATE_HOME/intern/events.jsonl`, and serves a local Unix socket at `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
 - `intern watch` streams one `EVENT` line per incoming message (`--once` drains any unread backlog as a batch or waits for the next event, then exits). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks delivery so events arriving between `--once` runs are never dropped.
-- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `hook`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
+- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `active`, `commit`, `pr`, `hook`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
 
 ## Install
 
@@ -50,8 +50,14 @@ make build
 
 `intern` includes two hook commands compatible with agent `hooks.json` (`PreToolUse` and `Stop`):
 
-- `intern hook pre-tool` gates unsandboxed `run_command` calls (`BypassSandbox: true`) by posting the command to the active channel or thread (falling back to your approval DM). React `+1` (or reply `y`) to approve, `-1` (or `n`) to deny, or let it time out to fall back to the local terminal prompt. Sandboxed commands pass straight through.
+- `intern hook pre-tool` gates unsandboxed `run_command` calls (`BypassSandbox: true`) by posting the command to the active channel or thread (falling back to your approval DM). React `👍` (or reply `y`) to approve, `👎` (or `n`) to deny, or let it time out to fall back to the local terminal prompt. When `enforce_git_tools` is enabled, it also denies raw `git commit` and `gh pr create` calls and directs the agent to `intern commit` and `intern pr` so `Co-Authored-By` trailers and PR footers are added deterministically.
 - `intern hook stop` checks `watchers` in `intern status` and asks the agent to re-arm `intern watch --once` if the daemon is connected with zero active watchers.
+
+## Deterministic commits and PRs
+
+- `intern active` prints the current active chat context (channel, message ID, thread root, author, and resolved `coAuthor`) from the daemon.
+- `intern commit [--repo DIR] [--co-author "Name <email>"] [--no-co-author] [git commit args...]` looks up the active requester in `users` and appends `--trailer "Co-Authored-By: Name <email>"` automatically.
+- `intern pr [--repo-dir DIR] [gh pr create args...]` wraps `gh pr create` and appends a footer referencing the requesting user, channel or DM, thread, and message ID.
 
 Example `.agents/hooks.json`:
 
@@ -97,9 +103,12 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `approval_routing` | `INTERN_APPROVAL_ROUTING` | none | Approval target routing: `active` (default, active channel/thread with DM fallback) or `dm` |
 | `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Fallback DM username or channel ID for `intern approve` (defaults to first approver DM) |
 | `approval_users` | `INTERN_APPROVAL_USERS` | none | Usernames authorized to approve commands (defaults to `allowed_dm_users`) |
+| `approval_allow_channel_members` | `INTERN_APPROVAL_ALLOW_CHANNEL_MEMBERS` | none | Allow any non-bot member of an allowed shared channel to approve or deny commands posted in that channel |
 | `approval_allow` | `INTERN_APPROVAL_ALLOW` | none | Command prefixes or `*` globs auto-allowed by `intern hook pre-tool` without prompting in chat |
 | `approval_ask` | `INTERN_APPROVAL_ASK` | none | Command prefixes or `*` globs that always prompt in chat (overrides `approval_allow`) |
 | `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
+| `users` | none | none | Map of chat usernames to `{"name", "email"}` used by `intern commit` for `Co-Authored-By` trailers |
+| `enforce_git_tools` | `INTERN_ENFORCE_GIT_TOOLS` | none | When true, `intern hook pre-tool` denies raw `git commit` and `gh pr create` in favor of `intern commit` and `intern pr` |
 | none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |
 
 ## Development

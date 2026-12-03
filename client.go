@@ -84,6 +84,12 @@ func (c *DaemonClient) Status() (DaemonStatus, error) {
 	return st, err
 }
 
+func (c *DaemonClient) Active() (ActiveContext, error) {
+	var ctx ActiveContext
+	err := c.doJSON(http.MethodGet, "/active", nil, &ctx)
+	return ctx, err
+}
+
 func (c *DaemonClient) Channels() ([]IrvcChannel, error) {
 	var chs []IrvcChannel
 	err := c.doJSON(http.MethodGet, "/channels", nil, &chs)

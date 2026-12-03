@@ -38,6 +38,20 @@ type DaemonStatus struct {
 	LastError       string   `json:"lastError,omitempty"`
 }
 
+type ActiveContext struct {
+	HasEvent     bool   `json:"hasEvent"`
+	Kind         string `json:"kind,omitempty"`
+	ChannelID    int64  `json:"channelId,omitempty"`
+	ChannelType  string `json:"channelType,omitempty"`
+	ChannelName  string `json:"channelName,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	MessageID    int64  `json:"messageId,omitempty"`
+	ThreadRootID int64  `json:"threadRootId,omitempty"`
+	Author       string `json:"author,omitempty"`
+	CoAuthor     string `json:"coAuthor,omitempty"`
+	AgeSec       int64  `json:"ageSec,omitempty"`
+}
+
 type Daemon struct {
 	cfg         Config
 	irvc        *IrvcClient
@@ -87,6 +101,7 @@ func runDaemon(cfg Config) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", d.handleStatus)
+	mux.HandleFunc("GET /active", d.handleActive)
 	mux.HandleFunc("GET /watch", d.handleWatch)
 	mux.HandleFunc("GET /channels", d.handleChannels)
 	mux.HandleFunc("GET /history", d.handleHistory)
@@ -354,7 +369,7 @@ func (d *Daemon) handleWSEvent(me IrvcUser, ev IrvcWSEvent) {
 		d.mu.Unlock()
 	case "message_edit":
 		if ev.Message != nil {
-			d.approvals.resolveByReaction(*ev.Message, d.cfg.canApprove)
+			d.approvals.resolveByReaction(*ev.Message, me.Username, d.cfg.canApprove)
 		}
 	case "message":
 		if ev.Message == nil || ev.Message.UserID == me.ID {
@@ -364,7 +379,7 @@ func (d *Daemon) handleWSEvent(me IrvcUser, ev IrvcWSEvent) {
 		if !ok {
 			return
 		}
-		if d.approvals.resolveByReply(ch, *ev.Message, d.cfg.canApprove) {
+		if d.approvals.resolveByReply(ch, *ev.Message, me.Username, d.cfg.canApprove) {
 			return
 		}
 		if ch.Type == "dm" {
@@ -442,6 +457,30 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	st.Total, st.Unread, st.Cursor = d.queue.Stats()
 	st.Watchers = d.watchers.Load()
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (d *Daemon) handleActive(w http.ResponseWriter, _ *http.Request) {
+	d.mu.RLock()
+	ev := d.lastEvent
+	at := d.lastEventAt
+	d.mu.RUnlock()
+	if ev.ChannelID <= 0 || at.IsZero() || time.Since(at) > 30*time.Minute {
+		writeJSON(w, http.StatusOK, ActiveContext{HasEvent: false})
+		return
+	}
+	writeJSON(w, http.StatusOK, ActiveContext{
+		HasEvent:     true,
+		Kind:         ev.Kind,
+		ChannelID:    ev.ChannelID,
+		ChannelType:  ev.ChannelType,
+		ChannelName:  ev.ChannelName,
+		Scope:        ev.Scope,
+		MessageID:    ev.MessageID,
+		ThreadRootID: ev.ThreadRootID,
+		Author:       ev.Author,
+		CoAuthor:     d.cfg.coAuthorFor(ev.Author),
+		AgeSec:       int64(time.Since(at).Seconds()),
+	})
 }
 
 func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {

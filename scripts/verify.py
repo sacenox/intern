@@ -74,9 +74,11 @@ def main():
         port = pick_port()
         irvc_url = f"http://127.0.0.1:{port}"
 
-        print("1. creating irvc invite and bot account")
+        print("1. creating irvc invites and bot account")
         inv_out = subprocess.check_output([irvc_bin, "--db", irvc_db, "invite"], text=True)
         invite_token = [l.split(":", 1)[1].strip() for l in inv_out.splitlines() if l.startswith("invite token:")][0]
+        inv2_out = subprocess.check_output([irvc_bin, "--db", irvc_db, "invite"], text=True)
+        invite2_token = [l.split(":", 1)[1].strip() for l in inv2_out.splitlines() if l.startswith("invite token:")][0]
         bot_out = subprocess.check_output([irvc_bin, "--db", irvc_db, "bot", "create", "intern"], text=True)
         bot_token = [l.split(":", 1)[1].strip() for l in bot_out.splitlines() if l.startswith("token:")][0]
 
@@ -101,7 +103,13 @@ def main():
                 return (data, {"Cookie": cookie}) if status == 200 and cookie else None
 
             human, human_hdrs = wait_for(claim, desc="irvc claim")
-            print(f"2. human user claimed id={human['id']} username={human['username']}")
+            _, bob_hdrs_raw, bob_user = json_req(
+                "POST",
+                f"{irvc_url}/api/claim",
+                {"token": invite2_token, "username": "bob", "password": "password123"},
+            )
+            bob_hdrs = {"Cookie": bob_hdrs_raw.get("Set-Cookie", "").split(";", 1)[0]}
+            print(f"2. human users claimed: alice(id={human['id']}), bob(id={bob_user['id']})")
 
             _, _, users = json_req("GET", f"{irvc_url}/api/users", headers=human_hdrs)
             bot_id = [u["id"] for u in users if u["username"] == "intern"][0]
@@ -132,6 +140,11 @@ def main():
                         "repos_dir": td,
                         "allowed_channels": ["general"],
                         "allowed_dm_users": ["alice"],
+                        "approval_allow_channel_members": True,
+                        "enforce_git_tools": True,
+                        "users": {
+                            "alice": {"name": "Alice Example", "email": "alice@example.com"},
+                        },
                     },
                     f,
                 )
@@ -314,11 +327,46 @@ def main():
                 return None
 
             app_msg = wait_for(find_approval_msg, desc="approval prompt routed to active channel thread")
-            json_req("POST", f"{irvc_url}/api/messages/{app_msg['id']}/reactions", {"reaction": "👍"}, headers=human_hdrs)
+            json_req("POST", f"{irvc_url}/api/messages/{app_msg['id']}/reactions", {"reaction": "👍"}, headers=bob_hdrs)
             th.join(timeout=5)
-            assert not th.is_alive(), "hook pre-tool did not finish after +1 reaction"
+            assert not th.is_alive(), "hook pre-tool did not finish after channel member 👍 reaction"
             assert hook_result["out"]["decision"] == "allow", hook_result
+            assert "bob" in hook_result["out"]["reason"], hook_result
             assert hook_result["out"]["permissionOverrides"] == ["command(git push origin staging)"], hook_result
+
+            raw_commit_hook = json.loads(
+                subprocess.check_output(
+                    [intern_bin, "hook", "pre-tool"],
+                    env=cli_env,
+                    input=json.dumps(
+                        {
+                            "toolCall": {
+                                "name": "run_command",
+                                "args": {"CommandLine": "git commit -m bypass", "BypassSandbox": False},
+                            }
+                        }
+                    ),
+                    text=True,
+                )
+            )
+            assert raw_commit_hook["decision"] == "deny" and "intern commit" in raw_commit_hook["reason"], raw_commit_hook
+
+            active_ctx = json.loads(subprocess.check_output([intern_bin, "active"], env=cli_env, text=True))
+            assert active_ctx["hasEvent"] and active_ctx["author"] == "alice", active_ctx
+            assert active_ctx["coAuthor"] == "Alice Example <alice@example.com>", active_ctx
+
+            demo_repo = os.path.join(td, "demo-repo")
+            os.makedirs(demo_repo, exist_ok=True)
+            subprocess.check_call(["git", "-C", demo_repo, "init"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.check_call(["git", "-C", demo_repo, "config", "user.name", "Intern Bot"])
+            subprocess.check_call(["git", "-C", demo_repo, "config", "user.email", "intern@example.com"])
+            with open(os.path.join(demo_repo, "a.txt"), "w") as f:
+                f.write("ok\n")
+            subprocess.check_call(["git", "-C", demo_repo, "add", "a.txt"])
+            subprocess.check_call([intern_bin, "commit", "--repo", demo_repo, "-m", "Add file"], env=cli_env, stdout=subprocess.DEVNULL)
+            commit_msg = subprocess.check_output(["git", "-C", demo_repo, "log", "-1", "--format=%B"], text=True)
+            assert "Co-Authored-By: Alice Example <alice@example.com>" in commit_msg, commit_msg
+            print("9a. active context, intern commit trailer, and PreToolUse git enforcement passed")
 
             deny_res = {}
 
@@ -347,7 +395,7 @@ def main():
             th2.join(timeout=5)
             assert not th2.is_alive(), "approve did not finish after DM 'n' reply"
             assert deny_res["rc"] == 2 and deny_res["out"]["status"] == "denied", deny_res
-            print("9. chat approval verified (active channel/thread routing +1 allow, DM override 'n' deny)")
+            print("9b. chat approval verified (channel-member 👍 allow by @bob, DM override 'n' deny)")
 
             time.sleep(0.15)
             st2 = json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True))

@@ -36,7 +36,7 @@ EVENT mention #2 channel=1("general") scope=shared msg=15 reply_to=10 thread=8 b
 
 ## Handle an incoming message
 
-1. Send `intern_typing` (or `intern typing <channel_id>`) and optionally toggle `+1` with `intern_react` on `msg` so the user knows you picked it up.
+1. Send `intern_typing` (or `intern typing <channel_id>`) and optionally toggle `👍` with `intern_react` on `msg` so the user knows you picked it up.
 2. Read full context before acting: call `intern_history` for the channel, and call `intern_thread` (or `intern thread <thread_id>`) when `thread=<id>` is present.
 3. Respect `scope=shared` versus `scope=private`. In `scope=shared` channels, never post local machine paths, hostnames, login names, or private operational details.
 4. Keep the watching conversation thin. For multi-step coding, debugging, or QA work, delegate the task to an isolated subagent and keep `intern watch --once` armed so chat stays responsive while work runs.
@@ -44,9 +44,15 @@ EVENT mention #2 channel=1("general") scope=shared msg=15 reply_to=10 thread=8 b
 6. For visual results or QA evidence, post screenshots or recordings with `intern_upload` (which also accepts `--reply-to` and `--thread`).
 7. When `intern watch --once` exited, start `intern watch --once` again before finishing your turn.
 
+## Commits and PRs
+
+- Use `intern commit [--repo DIR] ...` instead of raw `git commit` so the requesting user's `Co-Authored-By` trailer is added automatically from `users` in `config.json`.
+- Use `intern pr [--repo-dir DIR] ...` instead of raw `gh pr create` so the PR body gets a footer linking back to the requesting user, channel or DM, thread, and message ID.
+- Call `intern active` if you need to inspect the active requester or thread context.
+
 ## Reactions
 
-`irvc` supports four reaction keys: `+1`, `-1`, `heart`, and `laugh`.
+Use standard Unicode emojis (for example `👍`, `👎`, `❤️`, `😂`) with `intern_react` or `intern react`.
 
 ## Rules
 

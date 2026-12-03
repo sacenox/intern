@@ -28,10 +28,11 @@ type ApprovalResult struct {
 }
 
 type pendingApproval struct {
-	messageID  int64
-	channelID  int64
-	promptBody string
-	done       chan ApprovalResult
+	messageID      int64
+	channelID      int64
+	promptBody     string
+	allowAnyMember bool
+	done           chan ApprovalResult
 }
 
 type approvalHub struct {
@@ -43,12 +44,13 @@ func newApprovalHub() *approvalHub {
 	return &approvalHub{byMsg: map[int64]*pendingApproval{}}
 }
 
-func (h *approvalHub) register(msgID, chID int64, body string) *pendingApproval {
+func (h *approvalHub) register(msgID, chID int64, body string, allowAnyMember bool) *pendingApproval {
 	p := &pendingApproval{
-		messageID:  msgID,
-		channelID:  chID,
-		promptBody: body,
-		done:       make(chan ApprovalResult, 1),
+		messageID:      msgID,
+		channelID:      chID,
+		promptBody:     body,
+		allowAnyMember: allowAnyMember,
+		done:           make(chan ApprovalResult, 1),
 	}
 	h.mu.Lock()
 	h.byMsg[msgID] = p
@@ -62,17 +64,23 @@ func (h *approvalHub) remove(msgID int64) {
 	h.mu.Unlock()
 }
 
-func (h *approvalHub) resolveByReaction(msg IrvcMessage, canApprove func(string) bool) bool {
+func (h *approvalHub) resolveByReaction(msg IrvcMessage, botUser string, canApprove func(string) bool) bool {
 	h.mu.Lock()
 	p, ok := h.byMsg[msg.ID]
 	if !ok {
 		h.mu.Unlock()
 		return false
 	}
+	authorized := func(u string) bool {
+		if botUser != "" && strings.EqualFold(u, botUser) {
+			return false
+		}
+		return p.allowAnyMember || canApprove(u)
+	}
 	var status, by string
 	for _, key := range []string{"+1", "👍"} {
 		for _, u := range msg.Reactions[key] {
-			if canApprove(u) {
+			if authorized(u) {
 				status = "approved"
 				by = u
 				break
@@ -85,7 +93,7 @@ func (h *approvalHub) resolveByReaction(msg IrvcMessage, canApprove func(string)
 	if status == "" {
 		for _, key := range []string{"-1", "👎"} {
 			for _, u := range msg.Reactions[key] {
-				if canApprove(u) {
+				if authorized(u) {
 					status = "denied"
 					by = u
 					break
@@ -111,9 +119,9 @@ func (h *approvalHub) resolveByReaction(msg IrvcMessage, canApprove func(string)
 	return true
 }
 
-func (h *approvalHub) resolveByReply(ch IrvcChannel, msg IrvcMessage, canApprove func(string) bool) bool {
+func (h *approvalHub) resolveByReply(ch IrvcChannel, msg IrvcMessage, botUser string, canApprove func(string) bool) bool {
 	status := parseApprovalReply(msg.Body)
-	if status == "" || !canApprove(msg.Username) {
+	if status == "" || (botUser != "" && strings.EqualFold(msg.Username, botUser)) {
 		return false
 	}
 	h.mu.Lock()
@@ -133,7 +141,7 @@ func (h *approvalHub) resolveByReply(ch IrvcChannel, msg IrvcMessage, canApprove
 			target = matches[0]
 		}
 	}
-	if target == nil {
+	if target == nil || (!target.allowAnyMember && !canApprove(msg.Username)) {
 		h.mu.Unlock()
 		return false
 	}
@@ -150,9 +158,9 @@ func (h *approvalHub) resolveByReply(ch IrvcChannel, msg IrvcMessage, canApprove
 
 func parseApprovalReply(body string) string {
 	switch strings.ToLower(strings.TrimSpace(body)) {
-	case "y", "yes", "approve", "ok", "+1":
+	case "y", "yes", "approve", "ok", "+1", "👍":
 		return "approved"
-	case "n", "no", "deny", "reject", "-1":
+	case "n", "no", "deny", "reject", "-1", "👎":
 		return "denied"
 	default:
 		return ""
@@ -173,7 +181,7 @@ func formatApprovalPrompt(req ApprovalRequest) string {
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		fmt.Fprintf(&b, "\n%s", reason)
 	}
-	fmt.Fprintf(&b, "\n```sh\n%s\n```\nReact `+1` to approve or `-1` to deny (or reply `y` or `n`).", strings.TrimSpace(req.Command))
+	fmt.Fprintf(&b, "\n```sh\n%s\n```\nReact `👍` to approve or `👎` to deny (or reply `y` or `n`).", strings.TrimSpace(req.Command))
 	return b.String()
 }
 
@@ -259,7 +267,8 @@ func (d *Daemon) handleApprove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	p := d.approvals.register(msg.ID, ch.ID, prompt)
+	allowAny := d.cfg.ApprovalAllowChannelMembers && ch.Type != "dm" && d.cfg.allowsChannel(ch)
+	p := d.approvals.register(msg.ID, ch.ID, prompt, allowAny)
 	defer d.approvals.remove(msg.ID)
 
 	timer := time.NewTimer(time.Duration(timeoutSec) * time.Second)

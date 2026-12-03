@@ -10,21 +10,29 @@ import (
 	"strings"
 )
 
+type UserIdentity struct {
+	Name  string `json:"name"`
+	Email string `json:"email"`
+}
+
 type Config struct {
-	IrvcURL            string            `json:"irvc_url"`
-	ReposDir           string            `json:"repos_dir"`
-	SocketPath         string            `json:"socket_path"`
-	StateDir           string            `json:"state_dir"`
-	AllowedChannels    []string          `json:"allowed_channels,omitempty"`
-	AllowedDMUsers     []string          `json:"allowed_dm_users,omitempty"`
-	ChannelScopes      map[string]string `json:"channel_scopes,omitempty"`
-	ApprovalChannel    string            `json:"approval_channel,omitempty"`
-	ApprovalRouting    string            `json:"approval_routing,omitempty"`
-	ApprovalUsers      []string          `json:"approval_users,omitempty"`
-	ApprovalAllow      []string          `json:"approval_allow,omitempty"`
-	ApprovalAsk        []string          `json:"approval_ask,omitempty"`
-	ApprovalTimeoutSec int               `json:"approval_timeout_sec,omitempty"`
-	Token              string            `json:"-"`
+	IrvcURL                     string                  `json:"irvc_url"`
+	ReposDir                    string                  `json:"repos_dir"`
+	SocketPath                  string                  `json:"socket_path"`
+	StateDir                    string                  `json:"state_dir"`
+	AllowedChannels             []string                `json:"allowed_channels,omitempty"`
+	AllowedDMUsers              []string                `json:"allowed_dm_users,omitempty"`
+	ChannelScopes               map[string]string       `json:"channel_scopes,omitempty"`
+	ApprovalChannel             string                  `json:"approval_channel,omitempty"`
+	ApprovalRouting             string                  `json:"approval_routing,omitempty"`
+	ApprovalUsers               []string                `json:"approval_users,omitempty"`
+	ApprovalAllowChannelMembers bool                    `json:"approval_allow_channel_members,omitempty"`
+	ApprovalAllow               []string                `json:"approval_allow,omitempty"`
+	ApprovalAsk                 []string                `json:"approval_ask,omitempty"`
+	ApprovalTimeoutSec          int                     `json:"approval_timeout_sec,omitempty"`
+	Users                       map[string]UserIdentity `json:"users,omitempty"`
+	EnforceGitTools             bool                    `json:"enforce_git_tools,omitempty"`
+	Token                       string                  `json:"-"`
 }
 
 func configDir() string {
@@ -106,6 +114,12 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v, ok := os.LookupEnv("INTERN_APPROVAL_ASK"); ok {
 		cfg.ApprovalAsk = splitCSV(v)
 	}
+	if v, ok := parseEnvBool("INTERN_APPROVAL_ALLOW_CHANNEL_MEMBERS"); ok {
+		cfg.ApprovalAllowChannelMembers = v
+	}
+	if v, ok := parseEnvBool("INTERN_ENFORCE_GIT_TOOLS"); ok {
+		cfg.EnforceGitTools = v
+	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_TIMEOUT_SEC")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ApprovalTimeoutSec = n
@@ -151,6 +165,21 @@ func splitCSV(raw string) []string {
 		}
 	}
 	return out
+}
+
+func parseEnvBool(key string) (bool, bool) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return false, false
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true, true
+	case "0", "false", "no", "off":
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 func (c Config) allowsEvent(kind string, ch IrvcChannel, author string) bool {
@@ -212,6 +241,28 @@ func (c Config) canApprove(username string) bool {
 		}
 	}
 	return false
+}
+
+func (c Config) allowsChannel(ch IrvcChannel) bool {
+	return c.allowsEvent("mention", ch, "")
+}
+
+func (c Config) coAuthorFor(username string) string {
+	username = strings.TrimSpace(username)
+	if username == "" {
+		return ""
+	}
+	for k, u := range c.Users {
+		if strings.EqualFold(strings.TrimSpace(k), username) {
+			name := strings.TrimSpace(u.Name)
+			email := strings.TrimSpace(u.Email)
+			if name != "" && email != "" {
+				return fmt.Sprintf("%s <%s>", name, email)
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 func commandAutoAllowed(cmd string, allow, ask []string) bool {

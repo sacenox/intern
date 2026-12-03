@@ -34,12 +34,13 @@ type stopHookOutput struct {
 }
 
 type preToolHookOpts struct {
-	All           bool
-	TimeoutSec    int
-	Channel       string
-	AllowDecision string
-	Allow         []string
-	Ask           []string
+	All             bool
+	TimeoutSec      int
+	Channel         string
+	AllowDecision   string
+	Allow           []string
+	Ask             []string
+	EnforceGitTools bool
 }
 
 func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, out io.Writer) error {
@@ -57,12 +58,21 @@ func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, ou
 		_ = json.Unmarshal(input.ToolCall.Args, &args)
 	}
 
+	cmd := extractCommandString(args)
+	if opts.EnforceGitTools && cmd != "" {
+		if reason := blockedGitToolReason(cmd); reason != "" {
+			return encodeHookJSON(out, preToolHookOutput{
+				Decision: "deny",
+				Reason:   reason,
+			})
+		}
+	}
+
 	bypass, _ := args["BypassSandbox"].(bool)
 	if !opts.All && !bypass {
 		return encodeHookJSON(out, preToolHookOutput{Decision: "allow"})
 	}
 
-	cmd := extractCommandString(args)
 	if cmd == "" {
 		cmd = string(input.ToolCall.Args)
 	}

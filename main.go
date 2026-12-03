@@ -20,6 +20,7 @@ Commands:
   watch [--once] [--channel <id|name>]                  stream incoming chat events, one line per event
   mcp                                                   run the stdio MCP server
   status                                                print daemon status as JSON
+  active                                                print active chat event and resolved co-author as JSON
   channels                                              list channels and DMs
   history <channel_id> [--limit N] [--before ID]        print recent messages in a channel or DM
   thread <message_id>                                   print a thread root and its replies
@@ -31,6 +32,10 @@ Commands:
   typing <channel_id>                                   send a typing indicator
   approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] [--tool NAME] <command...>
                                                         request approval in chat (exit 0=ok, 2=deny, 3=timeout)
+  commit [--repo DIR] [--co-author "Name <email>"] [git commit args...]
+                                                        run git commit with deterministic Co-Authored-By trailer
+  pr [--repo-dir DIR] [--body TEXT | --body-file PATH] [gh pr create args...]
+                                                        run gh pr create with deterministic chat context footer
   hook pre-tool [--all] [--timeout SEC] [--channel TARGET] [--allow-decision allow|auto_approve]
                                                         handle a PreToolUse lifecycle hook on stdin/stdout
   hook stop                                             handle a Stop lifecycle hook on stdin/stdout
@@ -114,6 +119,12 @@ func runCLI(args []string) error {
 			return err
 		}
 		return printJSON(st)
+	case "active":
+		ctx, err := client.Active()
+		if err != nil {
+			return err
+		}
+		return printJSON(ctx)
 	case "channels":
 		chs, err := client.Channels()
 		if err != nil {
@@ -281,6 +292,10 @@ func runCLI(args []string) error {
 		default:
 			return exitError{code: 3}
 		}
+	case "commit":
+		return runCommitCommand(client, cfg, rest[1:])
+	case "pr":
+		return runPRCommand(client, rest[1:])
 	case "hook":
 		if len(rest) < 2 {
 			return errors.New("usage: intern hook <pre-tool|stop> [flags]")
@@ -289,8 +304,9 @@ func runCLI(args []string) error {
 		case "pre-tool":
 			hfs := flag.NewFlagSet("intern hook pre-tool", flag.ContinueOnError)
 			opts := preToolHookOpts{
-				Allow: cfg.ApprovalAllow,
-				Ask:   cfg.ApprovalAsk,
+				Allow:           cfg.ApprovalAllow,
+				Ask:             cfg.ApprovalAsk,
+				EnforceGitTools: cfg.EnforceGitTools,
 			}
 			hfs.BoolVar(&opts.All, "all", false, "")
 			hfs.IntVar(&opts.TimeoutSec, "timeout", 0, "")

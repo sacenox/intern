@@ -14,13 +14,13 @@ func TestApprovalHubReactionAndReply(t *testing.T) {
 	allow := func(u string) bool { return strings.EqualFold(u, "alice") }
 
 	hub := newApprovalHub()
-	p := hub.register(100, 55, "prompt")
+	p := hub.register(100, 55, "prompt", false)
 
 	if hub.resolveByReaction(IrvcMessage{
 		ID:        100,
 		ChannelID: 55,
 		Reactions: map[string][]string{"+1": {"bob"}},
-	}, allow) {
+	}, "intern", allow) {
 		t.Fatal("unauthorized reaction should be ignored")
 	}
 
@@ -28,7 +28,7 @@ func TestApprovalHubReactionAndReply(t *testing.T) {
 		ID:        100,
 		ChannelID: 55,
 		Reactions: map[string][]string{"+1": {"bob", "alice"}},
-	}, allow) {
+	}, "intern", allow) {
 		t.Fatal("expected alice +1 reaction to resolve approval")
 	}
 	res := <-p.done
@@ -36,15 +36,15 @@ func TestApprovalHubReactionAndReply(t *testing.T) {
 		t.Fatalf("unexpected reaction result: %+v", res)
 	}
 
-	p2 := hub.register(200, 55, "prompt 2")
+	p2 := hub.register(200, 55, "prompt 2", false)
 	dm := IrvcChannel{ID: 55, Type: "dm", Name: "alice"}
-	if hub.resolveByReply(dm, IrvcMessage{ID: 201, ChannelID: 55, Username: "alice", Body: "let's check later"}, allow) {
+	if hub.resolveByReply(dm, IrvcMessage{ID: 201, ChannelID: 55, Username: "alice", Body: "let's check later"}, "intern", allow) {
 		t.Fatal("non-approval message should not be consumed")
 	}
-	if hub.resolveByReply(dm, IrvcMessage{ID: 202, ChannelID: 55, Username: "bob", Body: "no"}, allow) {
+	if hub.resolveByReply(dm, IrvcMessage{ID: 202, ChannelID: 55, Username: "bob", Body: "no"}, "intern", allow) {
 		t.Fatal("unauthorized user reply should not resolve")
 	}
-	if !hub.resolveByReply(dm, IrvcMessage{ID: 203, ChannelID: 55, Username: "alice", Body: "n"}, allow) {
+	if !hub.resolveByReply(dm, IrvcMessage{ID: 203, ChannelID: 55, Username: "alice", Body: "n"}, "intern", allow) {
 		t.Fatal("expected single-pending DM reply to resolve")
 	}
 	res2 := <-p2.done
@@ -52,12 +52,12 @@ func TestApprovalHubReactionAndReply(t *testing.T) {
 		t.Fatalf("unexpected reply result: %+v", res2)
 	}
 
-	p3 := hub.register(300, 55, "prompt 3")
-	p4 := hub.register(301, 55, "prompt 4")
-	if hub.resolveByReply(dm, IrvcMessage{ID: 302, ChannelID: 55, Username: "alice", Body: "yes"}, allow) {
+	p3 := hub.register(300, 55, "prompt 3", false)
+	p4 := hub.register(301, 55, "prompt 4", false)
+	if hub.resolveByReply(dm, IrvcMessage{ID: 302, ChannelID: 55, Username: "alice", Body: "yes"}, "intern", allow) {
 		t.Fatal("ambiguous DM reply with 2 pending approvals should not resolve without reply_to")
 	}
-	if !hub.resolveByReply(dm, IrvcMessage{ID: 303, ChannelID: 55, Username: "alice", ReplyToID: 301, Body: "yes"}, allow) {
+	if !hub.resolveByReply(dm, IrvcMessage{ID: 303, ChannelID: 55, Username: "alice", ReplyToID: 301, Body: "yes"}, "intern", allow) {
 		t.Fatal("expected inline reply_to to disambiguate pending approval")
 	}
 	res4 := <-p4.done
@@ -65,6 +65,47 @@ func TestApprovalHubReactionAndReply(t *testing.T) {
 		t.Fatalf("unexpected disambiguated result: %+v", res4)
 	}
 	hub.remove(p3.messageID)
+}
+
+func TestApprovalChannelMembersPolicy(t *testing.T) {
+	allow := func(u string) bool { return strings.EqualFold(u, "alice") }
+	ch := IrvcChannel{ID: 54, Type: "text", Name: "dev"}
+	hub := newApprovalHub()
+
+	p := hub.register(400, 54, "prompt", true)
+	if hub.resolveByReaction(IrvcMessage{
+		ID:        400,
+		ChannelID: 54,
+		Reactions: map[string][]string{"👍": {"intern"}},
+	}, "intern", allow) {
+		t.Fatal("bot must never self-approve")
+	}
+	if !hub.resolveByReaction(IrvcMessage{
+		ID:        400,
+		ChannelID: 54,
+		Reactions: map[string][]string{"👍": {"bob"}},
+	}, "intern", allow) {
+		t.Fatal("expected channel member bob to approve via reaction when allowAnyMember is true")
+	}
+	res := <-p.done
+	if res.Status != "approved" || res.By != "bob" {
+		t.Fatalf("unexpected channel member reaction result: %+v", res)
+	}
+
+	p2 := hub.register(401, 54, "prompt 2", true)
+	if hub.resolveByReply(ch, IrvcMessage{ID: 402, ChannelID: 54, Username: "intern", ReplyToID: 401, Body: "y"}, "intern", allow) {
+		t.Fatal("bot reply must never self-approve")
+	}
+	if hub.resolveByReply(ch, IrvcMessage{ID: 403, ChannelID: 54, Username: "bob", Body: "n"}, "intern", allow) {
+		t.Fatal("shared channel reply without reply_to should not resolve")
+	}
+	if !hub.resolveByReply(ch, IrvcMessage{ID: 404, ChannelID: 54, Username: "bob", ReplyToID: 401, Body: "👎"}, "intern", allow) {
+		t.Fatal("expected channel member bob inline reply to deny when allowAnyMember is true")
+	}
+	res2 := <-p2.done
+	if res2.Status != "denied" || res2.By != "bob" {
+		t.Fatalf("unexpected channel member reply result: %+v", res2)
+	}
 }
 
 func TestHookPreToolAndStop(t *testing.T) {
