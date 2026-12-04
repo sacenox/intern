@@ -40,6 +40,7 @@ type DaemonStatus struct {
 
 type ActiveContext struct {
 	HasEvent     bool   `json:"hasEvent"`
+	EventSeq     int64  `json:"eventSeq,omitempty"`
 	Kind         string `json:"kind,omitempty"`
 	ChannelID    int64  `json:"channelId,omitempty"`
 	ChannelType  string `json:"channelType,omitempty"`
@@ -56,6 +57,7 @@ type Daemon struct {
 	cfg         Config
 	irvc        *IrvcClient
 	queue       *EventQueue
+	traces      *TraceStore
 	approvals   *approvalHub
 	logger      *log.Logger
 	watchers    atomic.Int64
@@ -80,11 +82,16 @@ func runDaemon(cfg Config) error {
 	if err != nil {
 		return err
 	}
+	tr, err := openTraceStore(cfg.StateDir)
+	if err != nil {
+		return err
+	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	d := &Daemon{
 		cfg:       cfg,
 		irvc:      newIrvcClient(cfg.IrvcURL, cfg.Token),
 		queue:     q,
+		traces:    tr,
 		approvals: newApprovalHub(),
 		logger:    logger,
 		channels:  map[int64]IrvcChannel{},
@@ -112,10 +119,28 @@ func runDaemon(cfg Config) error {
 	mux.HandleFunc("POST /read", d.handleRead)
 	mux.HandleFunc("POST /typing", d.handleTyping)
 	mux.HandleFunc("POST /approve", d.handleApprove)
+	mux.HandleFunc("POST /traces", d.handlePostTrace)
+	mux.HandleFunc("GET /traces", d.handleGetTraces)
+	mux.HandleFunc("GET /traces/stream", d.handleTracesStream)
 
 	srv := &http.Server{Handler: mux}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	var uiSrv *http.Server
+	if addr := strings.TrimSpace(cfg.UIListen); addr != "" {
+		uiLn, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("listen ui %s: %w", addr, err)
+		}
+		uiSrv = &http.Server{Handler: newDaemonUIHandler(d)}
+		go func() {
+			logger.Printf("intern ui listening on http://%s", uiLn.Addr().String())
+			if err := uiSrv.Serve(uiLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Printf("ui server error: %v", err)
+			}
+		}()
+	}
 
 	go d.connectLoop(ctx)
 	go func() {
@@ -124,6 +149,9 @@ func runDaemon(cfg Config) error {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
+		if uiSrv != nil {
+			_ = uiSrv.Shutdown(shutCtx)
+		}
 	}()
 
 	logger.Printf("intern daemon listening on %s (irvc=%s)", cfg.SocketPath, cfg.IrvcURL)
@@ -459,17 +487,50 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, st)
 }
 
-func (d *Daemon) handleActive(w http.ResponseWriter, _ *http.Request) {
+func (d *Daemon) activeEventSnapshot() (QueueEvent, time.Time, bool) {
 	d.mu.RLock()
 	ev := d.lastEvent
 	at := d.lastEventAt
 	d.mu.RUnlock()
 	if ev.ChannelID <= 0 || at.IsZero() || time.Since(at) > 30*time.Minute {
+		return QueueEvent{}, time.Time{}, false
+	}
+	return ev, at, true
+}
+
+func (d *Daemon) recordTrace(entry TraceEntry) (TraceEntry, error) {
+	if d.traces == nil {
+		return entry, nil
+	}
+	if entry.EventSeq == 0 {
+		if ev, _, ok := d.activeEventSnapshot(); ok {
+			entry.EventSeq = ev.Seq
+			if entry.ChannelID == 0 {
+				entry.ChannelID = ev.ChannelID
+			}
+			if entry.ChannelName == "" {
+				entry.ChannelName = ev.ChannelName
+			}
+			if entry.MessageID == 0 {
+				entry.MessageID = ev.MessageID
+			}
+			if entry.Author == "" {
+				entry.Author = ev.Author
+			}
+		}
+	}
+	return d.traces.Append(entry, d.cfg.Token)
+}
+
+func (d *Daemon) handleActive(w http.ResponseWriter, _ *http.Request) {
+	ev, at, ok := d.activeEventSnapshot()
+	if !ok {
 		writeJSON(w, http.StatusOK, ActiveContext{HasEvent: false})
 		return
 	}
 	writeJSON(w, http.StatusOK, ActiveContext{
 		HasEvent:     true,
+		EventSeq:     ev.Seq,
 		Kind:         ev.Kind,
 		ChannelID:    ev.ChannelID,
 		ChannelType:  ev.ChannelType,
@@ -481,6 +542,114 @@ func (d *Daemon) handleActive(w http.ResponseWriter, _ *http.Request) {
 		CoAuthor:     d.cfg.coAuthorFor(ev.Author),
 		AgeSec:       int64(time.Since(at).Seconds()),
 	})
+}
+
+func (d *Daemon) handlePostTrace(w http.ResponseWriter, r *http.Request) {
+	var entry TraceEntry
+	if err := json.NewDecoder(io.LimitReader(r.Body, 2*1024*1024)).Decode(&entry); err != nil {
+		writeErr(w, http.StatusBadRequest, errors.New("invalid trace json"))
+		return
+	}
+	if strings.TrimSpace(entry.Source) == "" {
+		entry.Source = requestTraceSource(r, "daemon")
+	}
+	saved, err := d.recordTrace(entry)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (d *Daemon) handleGetTraces(w http.ResponseWriter, r *http.Request) {
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	events := d.queue.Events()
+	if events == nil {
+		events = []QueueEvent{}
+	}
+	var traces []TraceEntry
+	if d.traces != nil {
+		traces = d.traces.List(since, limit)
+	} else {
+		traces = []TraceEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"events": events,
+		"traces": traces,
+	})
+}
+
+func (d *Daemon) handleTracesStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, http.StatusInternalServerError, errors.New("streaming unsupported"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	evCh, unsubEv := d.queue.SubscribeAll()
+	defer unsubEv()
+	trCh, unsubTr := d.traces.Subscribe()
+	defer unsubTr()
+
+	ticker := time.NewTicker(20 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case ev := <-evCh:
+			if writeSSE(w, "event", ev) != nil {
+				return
+			}
+			flusher.Flush()
+		case tr := <-trCh:
+			if writeSSE(w, "trace", tr) != nil {
+				return
+			}
+			flusher.Flush()
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			flusher.Flush()
+		}
+	}
+}
+
+func writeSSE(w io.Writer, event string, payload any) error {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, raw)
+	return err
+}
+
+func requestTraceSource(r *http.Request, fallback string) string {
+	if s := strings.TrimSpace(r.Header.Get("X-Intern-Source")); s != "" {
+		return s
+	}
+	return fallback
+}
+
+func (d *Daemon) channelLabel(channelID int64) string {
+	d.mu.RLock()
+	ch, ok := d.channels[channelID]
+	d.mu.RUnlock()
+	if !ok {
+		return fmt.Sprintf("channel %d", channelID)
+	}
+	if ch.Type == "dm" {
+		return "DM " + ch.Name
+	}
+	return "#" + ch.Name
 }
 
 func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
@@ -602,12 +771,38 @@ func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("channelId and body are required"))
 		return
 	}
+	start := time.Now()
+	src := requestTraceSource(r, "daemon")
+	tool := "intern reply"
+	if src == "mcp" {
+		tool = "intern_reply"
+	}
 	msg, err := d.irvc.SendMessage(req.ChannelID, req.Body, req.ReplyToID, req.ThreadRootID)
 	if err != nil {
+		_, _ = d.recordTrace(TraceEntry{
+			Source:     src,
+			Category:   "effect",
+			Kind:       "chat",
+			Tool:       tool,
+			Summary:    "reply " + d.channelLabel(req.ChannelID),
+			Status:     "error",
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     err.Error(),
+		})
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
 	_ = d.irvc.MarkRead(req.ChannelID)
+	_, _ = d.recordTrace(TraceEntry{
+		Source:     src,
+		Category:   "effect",
+		Kind:       "chat",
+		Tool:       tool,
+		Summary:    fmt.Sprintf("reply %s: %s", d.channelLabel(req.ChannelID), compactSingleLine(req.Body, 64)),
+		Status:     "ok",
+		DurationMs: time.Since(start).Milliseconds(),
+		Output:     req.Body,
+	})
 	writeJSON(w, http.StatusOK, msg)
 }
 
@@ -620,11 +815,36 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("messageId and reaction (+1, -1, heart, laugh) are required"))
 		return
 	}
+	start := time.Now()
+	src := requestTraceSource(r, "daemon")
+	tool := "intern react"
+	if src == "mcp" {
+		tool = "intern_react"
+	}
 	msg, err := d.irvc.ToggleReaction(req.MessageID, req.Reaction)
 	if err != nil {
+		_, _ = d.recordTrace(TraceEntry{
+			Source:     src,
+			Category:   "effect",
+			Kind:       "chat",
+			Tool:       tool,
+			Summary:    fmt.Sprintf("react %s on msg #%d", req.Reaction, req.MessageID),
+			Status:     "error",
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     err.Error(),
+		})
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
+	_, _ = d.recordTrace(TraceEntry{
+		Source:     src,
+		Category:   "effect",
+		Kind:       "chat",
+		Tool:       tool,
+		Summary:    fmt.Sprintf("react %s on msg #%d", req.Reaction, req.MessageID),
+		Status:     "ok",
+		DurationMs: time.Since(start).Milliseconds(),
+	})
 	writeJSON(w, http.StatusOK, msg)
 }
 
@@ -640,8 +860,25 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("channelId and path are required"))
 		return
 	}
+	start := time.Now()
+	src := requestTraceSource(r, "daemon")
+	tool := "intern upload"
+	if src == "mcp" {
+		tool = "intern_upload"
+	}
 	mediaURL, err := d.irvc.Upload(req.Path)
 	if err != nil {
+		_, _ = d.recordTrace(TraceEntry{
+			Source:     src,
+			Category:   "effect",
+			Kind:       "chat",
+			Tool:       tool,
+			Summary:    fmt.Sprintf("upload %s to %s", filepath.Base(req.Path), d.channelLabel(req.ChannelID)),
+			Command:    req.Path,
+			Status:     "error",
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     err.Error(),
+		})
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
@@ -651,10 +888,37 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	msg, err := d.irvc.SendMessage(req.ChannelID, body, req.ReplyToID, req.ThreadRootID)
 	if err != nil {
+		_, _ = d.recordTrace(TraceEntry{
+			Source:     src,
+			Category:   "effect",
+			Kind:       "chat",
+			Tool:       tool,
+			Summary:    fmt.Sprintf("upload %s to %s", filepath.Base(req.Path), d.channelLabel(req.ChannelID)),
+			Command:    req.Path,
+			Status:     "error",
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     err.Error(),
+		})
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
 	_ = d.irvc.MarkRead(req.ChannelID)
+	fullMediaURL := mediaURL
+	if strings.HasPrefix(mediaURL, "/") && d.cfg.IrvcURL != "" {
+		fullMediaURL = d.cfg.IrvcURL + mediaURL
+	}
+	_, _ = d.recordTrace(TraceEntry{
+		Source:     src,
+		Category:   "effect",
+		Kind:       "chat",
+		Tool:       tool,
+		Summary:    fmt.Sprintf("upload %s to %s", filepath.Base(req.Path), d.channelLabel(req.ChannelID)),
+		Command:    req.Path,
+		Status:     "ok",
+		DurationMs: time.Since(start).Milliseconds(),
+		Links:      []TraceLink{{Label: filepath.Base(req.Path), URL: fullMediaURL, Kind: "media"}},
+		Output:     req.Caption,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"url": mediaURL, "message": msg})
 }
 

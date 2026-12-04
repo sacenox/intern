@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import socket
@@ -42,6 +43,24 @@ def json_req(method, url, body=None, headers=None):
     with urllib.request.urlopen(req, timeout=5) as resp:
         raw = resp.read()
         return resp.status, resp.headers, (json.loads(raw) if raw else None)
+
+
+def unix_json_get(sock_path, path):
+    class UnixHTTPConnection(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(5.0)
+            self.sock.connect(sock_path)
+
+    conn = UnixHTTPConnection("intern")
+    try:
+        conn.request("GET", path)
+        resp = conn.getresponse()
+        raw = resp.read()
+        assert resp.status == 200, (resp.status, raw)
+        return json.loads(raw.decode())
+    finally:
+        conn.close()
 
 
 def wait_for(fn, timeout=5.0, desc="condition"):
@@ -353,6 +372,7 @@ def main():
 
             active_ctx = json.loads(subprocess.check_output([intern_bin, "active"], env=cli_env, text=True))
             assert active_ctx["hasEvent"] and active_ctx["author"] == "alice", active_ctx
+            assert active_ctx["eventSeq"] > 0, active_ctx
             assert active_ctx["coAuthor"] == "Alice Example <alice@example.com>", active_ctx
 
             demo_repo = os.path.join(td, "demo-repo")
@@ -367,6 +387,58 @@ def main():
             commit_msg = subprocess.check_output(["git", "-C", demo_repo, "log", "-1", "--format=%B"], text=True)
             assert "Co-Authored-By: Alice Example <alice@example.com>" in commit_msg, commit_msg
             print("9a. active context, intern commit trailer, and PreToolUse git enforcement passed")
+
+            post_tool_out = json.loads(
+                subprocess.check_output(
+                    [intern_bin, "hook", "post-tool"],
+                    env=cli_env,
+                    input=json.dumps(
+                        {
+                            "toolCall": {
+                                "id": "call_pr_1",
+                                "name": "run_command",
+                                "args": {"CommandLine": "gh pr create --title Add-trace-view"},
+                            },
+                            "toolResponse": {"output": "https://github.com/acme/intern/pull/31\n"},
+                            "cwd": demo_repo,
+                        }
+                    ),
+                    text=True,
+                )
+            )
+            assert post_tool_out == {}, post_tool_out
+
+            sock_path = os.path.join(xdg_run, "intern.sock")
+            trace_data = unix_json_get(sock_path, "/traces")
+            pr_traces = [
+                tr for tr in trace_data["traces"]
+                if tr.get("source") == "hook:post"
+                and tr.get("eventSeq") == active_ctx["eventSeq"]
+                and any(l.get("url") == "https://github.com/acme/intern/pull/31" for l in tr.get("links", []))
+            ]
+            assert len(pr_traces) == 1, trace_data["traces"]
+            assert pr_traces[0]["category"] == "effect" and pr_traces[0]["kind"] == "github", pr_traces[0]
+            assert any(tr.get("source") == "commit" for tr in trace_data["traces"]), trace_data["traces"]
+            assert any(tr.get("source") == "hook:pre" and tr.get("status") == "denied" for tr in trace_data["traces"]), trace_data["traces"]
+
+            ui_port = pick_port()
+            ui_proc = subprocess.Popen(
+                [intern_bin, "ui", "--listen", f"127.0.0.1:{ui_port}"],
+                env=cli_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                ui_state = wait_for(
+                    lambda: json_req("GET", f"http://127.0.0.1:{ui_port}/api/state")[2],
+                    desc="intern ui /api/state",
+                )
+                assert ui_state["live"] and len(ui_state["traces"]) >= 3, ui_state
+            finally:
+                ui_proc.terminate()
+                ui_proc.wait(timeout=5)
+            print("9b. PostToolUse trace, active event linkage, GitHub PR link extraction, and intern ui passed")
 
             deny_res = {}
 
@@ -395,7 +467,7 @@ def main():
             th2.join(timeout=5)
             assert not th2.is_alive(), "approve did not finish after DM 'n' reply"
             assert deny_res["rc"] == 2 and deny_res["out"]["status"] == "denied", deny_res
-            print("9b. chat approval verified (channel-member 👍 allow by @bob, DM override 'n' deny)")
+            print("9c. chat approval verified (channel-member 👍 allow by @bob, DM override 'n' deny)")
 
             time.sleep(0.15)
             st2 = json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True))

@@ -38,7 +38,9 @@ Commands:
                                                         run gh pr create with deterministic chat context footer
   hook pre-tool [--all] [--timeout SEC] [--channel TARGET] [--allow-decision allow|auto_approve]
                                                         handle a PreToolUse lifecycle hook on stdin/stdout
+  hook post-tool                                        handle a PostToolUse lifecycle hook on stdin/stdout
   hook stop                                             handle a Stop lifecycle hook on stdin/stdout
+  ui [--listen ADDR]                                    serve the local observability and trace review UI
 
 Global flags:
   --config PATH       config file path (default: $XDG_CONFIG_HOME/intern/config.json)
@@ -298,7 +300,7 @@ func runCLI(args []string) error {
 		return runPRCommand(client, rest[1:])
 	case "hook":
 		if len(rest) < 2 {
-			return errors.New("usage: intern hook <pre-tool|stop> [flags]")
+			return errors.New("usage: intern hook <pre-tool|post-tool|stop> [flags]")
 		}
 		switch rest[1] {
 		case "pre-tool":
@@ -316,11 +318,24 @@ func runCLI(args []string) error {
 				return err
 			}
 			return runPreToolHook(client, opts, os.Stdin, os.Stdout)
+		case "post-tool":
+			return runPostToolHook(client, os.Stdin, os.Stdout)
 		case "stop":
 			return runStopHook(client, os.Stdin, os.Stdout)
 		default:
-			return fmt.Errorf("unknown hook %q: expected pre-tool or stop", rest[1])
+			return fmt.Errorf("unknown hook %q: expected pre-tool, post-tool, or stop", rest[1])
 		}
+	case "ui":
+		ufs := flag.NewFlagSet("intern ui", flag.ContinueOnError)
+		defaultListen := cfg.UIListen
+		if defaultListen == "" {
+			defaultListen = "127.0.0.1:7337"
+		}
+		listenAddr := ufs.String("listen", defaultListen, "")
+		if err := ufs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		return runUI(cfg, client, *listenAddr)
 	default:
 		return fmt.Errorf("unknown command %q: run intern --help", rest[0])
 	}

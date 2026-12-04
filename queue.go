@@ -54,27 +54,13 @@ func openEventQueue(stateDir string) (*EventQueue, error) {
 }
 
 func (q *EventQueue) load() error {
-	if f, err := os.Open(q.eventsPath); err == nil {
-		defer f.Close()
-		sc := bufio.NewScanner(f)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			line := strings.TrimSpace(sc.Text())
-			if line == "" {
-				continue
-			}
-			var ev QueueEvent
-			if err := json.Unmarshal([]byte(line), &ev); err != nil {
-				return fmt.Errorf("parse %s: %w", q.eventsPath, err)
-			}
-			q.events = append(q.events, ev)
-			q.seenMsgIDs[ev.MessageID] = true
-		}
-		if err := sc.Err(); err != nil {
-			return fmt.Errorf("scan %s: %w", q.eventsPath, err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("open %s: %w", q.eventsPath, err)
+	loaded, err := readEventsFile(q.eventsPath)
+	if err != nil {
+		return err
+	}
+	for _, ev := range loaded {
+		q.events = append(q.events, ev)
+		q.seenMsgIDs[ev.MessageID] = true
 	}
 
 	if raw, err := os.ReadFile(q.cursorPath); err == nil {
@@ -90,6 +76,35 @@ func (q *EventQueue) load() error {
 		return fmt.Errorf("read %s: %w", q.cursorPath, err)
 	}
 	return nil
+}
+
+func readEventsFile(path string) ([]QueueEvent, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open %s: %w", path, err)
+	}
+	defer f.Close()
+	var out []QueueEvent
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ev QueueEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			return nil, fmt.Errorf("parse %s: %w", path, err)
+		}
+		out = append(out, ev)
+	}
+	if err := sc.Err(); err != nil {
+		return nil, fmt.Errorf("scan %s: %w", path, err)
+	}
+	return out, nil
 }
 
 func (q *EventQueue) Append(ev QueueEvent) (QueueEvent, bool, error) {
@@ -177,6 +192,26 @@ func (q *EventQueue) Stats() (total int, unread int, cursor int64) {
 		}
 	}
 	return total, unread, cursor
+}
+
+func (q *EventQueue) Events() []QueueEvent {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := make([]QueueEvent, len(q.events))
+	copy(out, q.events)
+	return out
+}
+
+func (q *EventQueue) SubscribeAll() (chan QueueEvent, func()) {
+	q.mu.Lock()
+	ch := make(chan QueueEvent, 64)
+	q.subscribers[ch] = struct{}{}
+	q.mu.Unlock()
+	return ch, func() {
+		q.mu.Lock()
+		delete(q.subscribers, ch)
+		q.mu.Unlock()
+	}
 }
 
 func matchesChannel(ev QueueEvent, filter string) bool {

@@ -32,6 +32,7 @@ type Config struct {
 	ApprovalTimeoutSec          int                     `json:"approval_timeout_sec,omitempty"`
 	Users                       map[string]UserIdentity `json:"users,omitempty"`
 	EnforceGitTools             bool                    `json:"enforce_git_tools,omitempty"`
+	UIListen                    string                  `json:"ui_listen,omitempty"`
 	Token                       string                  `json:"-"`
 }
 
@@ -125,6 +126,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 			cfg.ApprovalTimeoutSec = n
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_UI_LISTEN")); v != "" {
+		cfg.UIListen = v
+	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
 
 	if overrides.IrvcURL != "" {
@@ -138,6 +142,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if overrides.StateDir != "" {
 		cfg.StateDir = overrides.StateDir
+	}
+	if overrides.UIListen != "" {
+		cfg.UIListen = overrides.UIListen
 	}
 
 	cfg.IrvcURL = strings.TrimRight(strings.TrimSpace(cfg.IrvcURL), "/")

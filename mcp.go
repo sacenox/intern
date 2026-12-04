@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"time"
 )
 
 type rpcRequest struct {
@@ -140,6 +141,7 @@ var mcpTools = []mcpTool{
 }
 
 func runMCP(client *DaemonClient, in io.Reader, out io.Writer) error {
+	mcpClient := client.withSource("mcp")
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(out)
@@ -160,7 +162,7 @@ func runMCP(client *DaemonClient, in io.Reader, out io.Writer) error {
 		if len(req.ID) == 0 {
 			continue
 		}
-		resp := handleMCPRequest(client, req)
+		resp := handleMCPRequest(mcpClient, req)
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}
@@ -218,8 +220,10 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
 	}
+	start := time.Now()
 	var out any
 	var err error
+	daemonTraced := false
 	switch name {
 	case "intern_status":
 		out, err = client.Status()
@@ -248,6 +252,7 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 			out = map[string]any{"root": root, "replies": replies}
 		}
 	case "intern_reply":
+		daemonTraced = true
 		var args struct {
 			ChannelID    int64  `json:"channel_id"`
 			Body         string `json:"body"`
@@ -258,6 +263,7 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 			out, err = client.Reply(args.ChannelID, args.Body, args.ReplyToID, args.ThreadRootID)
 		}
 	case "intern_react":
+		daemonTraced = true
 		var args struct {
 			MessageID int64  `json:"message_id"`
 			Reaction  string `json:"reaction"`
@@ -266,6 +272,7 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 			out, err = client.React(args.MessageID, args.Reaction)
 		}
 	case "intern_upload":
+		daemonTraced = true
 		var args struct {
 			ChannelID    int64  `json:"channel_id"`
 			Path         string `json:"path"`
@@ -297,6 +304,23 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 		}
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
+	}
+	if !daemonTraced && client != nil {
+		status := "ok"
+		outText := ""
+		if err != nil {
+			status = "error"
+			outText = err.Error()
+		}
+		_ = client.RecordTrace(TraceEntry{
+			Source:     "mcp",
+			Tool:       name,
+			Summary:    name + " " + compactSingleLine(string(rawArgs), 64),
+			Command:    string(rawArgs),
+			Status:     status,
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     outText,
+		})
 	}
 	if err != nil {
 		return err.Error(), true

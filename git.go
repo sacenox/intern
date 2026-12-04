@@ -1,13 +1,43 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	rem := b.max - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			b.buf.Write(p[:rem])
+		} else {
+			b.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (b *cappedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func formatPRFooter(ctx ActiveContext) string {
 	if !ctx.HasEvent {
@@ -86,11 +116,62 @@ func runCommitCommand(client *DaemonClient, cfg Config, args []string) error {
 	}
 	cmdArgs = append(cmdArgs, gitArgs...)
 
+	start := time.Now()
+	outBuf := &cappedBuffer{max: maxTraceOutputBytes * 2}
 	cmd := exec.Command("git", cmdArgs...)
 	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	cmd.Stdout = io.MultiWriter(os.Stdout, outBuf)
+	cmd.Stderr = io.MultiWriter(os.Stderr, outBuf)
+	runErr := cmd.Run()
+
+	if client != nil {
+		status := "ok"
+		var exitCode *int
+		if runErr != nil {
+			status = "error"
+			if ee, ok := runErr.(*exec.ExitError); ok {
+				code := ee.ExitCode()
+				exitCode = &code
+			}
+		}
+		summary := "git commit"
+		if runErr == nil {
+			if head := gitCommitSummary(repoDir); head != "" {
+				summary = "git commit " + head
+			}
+		}
+		cwd := repoDir
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		_ = client.RecordTrace(TraceEntry{
+			Source:     "commit",
+			Category:   "effect",
+			Kind:       "git",
+			Tool:       "intern commit",
+			Summary:    summary,
+			Command:    "git " + strings.Join(cmdArgs, " "),
+			Cwd:        cwd,
+			Status:     status,
+			ExitCode:   exitCode,
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     outBuf.String(),
+		})
+	}
+	return runErr
+}
+
+func gitCommitSummary(repoDir string) string {
+	args := []string{}
+	if repoDir != "" {
+		args = append(args, "-C", repoDir)
+	}
+	args = append(args, "log", "-1", "--format=%h %s")
+	out, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return ""
+	}
+	return compactSingleLine(string(out), 80)
 }
 
 func hasCoAuthorArg(args []string) bool {
@@ -167,14 +248,47 @@ func runPRCommand(client *DaemonClient, args []string) error {
 	cmdArgs := append([]string{"pr", "create"}, ghArgs...)
 	cmdArgs = append(cmdArgs, "--body-file", "-")
 
+	start := time.Now()
+	outBuf := &cappedBuffer{max: maxTraceOutputBytes * 2}
 	cmd := exec.Command("gh", cmdArgs...)
 	if repoDir != "" {
 		cmd.Dir = repoDir
 	}
 	cmd.Stdin = strings.NewReader(finalBody + "\n")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	cmd.Stdout = io.MultiWriter(os.Stdout, outBuf)
+	cmd.Stderr = io.MultiWriter(os.Stderr, outBuf)
+	runErr := cmd.Run()
+
+	if client != nil {
+		status := "ok"
+		var exitCode *int
+		if runErr != nil {
+			status = "error"
+			if ee, ok := runErr.(*exec.ExitError); ok {
+				code := ee.ExitCode()
+				exitCode = &code
+			}
+		}
+		cwd := repoDir
+		if cwd == "" {
+			cwd, _ = os.Getwd()
+		}
+		entry := TraceEntry{
+			Source:     "pr",
+			Category:   "effect",
+			Kind:       "github",
+			Tool:       "intern pr",
+			Command:    "gh " + strings.Join(cmdArgs, " "),
+			Cwd:        cwd,
+			Status:     status,
+			ExitCode:   exitCode,
+			DurationMs: time.Since(start).Milliseconds(),
+			Output:     outBuf.String(),
+		}
+		classifyTrace(&entry)
+		_ = client.RecordTrace(entry)
+	}
+	return runErr
 }
 
 func blockedGitToolReason(cmdLine string) string {

@@ -261,6 +261,7 @@ func (d *Daemon) handleApprove(w http.ResponseWriter, r *http.Request) {
 		timeoutSec = 180
 	}
 
+	start := time.Now()
 	prompt := formatApprovalPrompt(req)
 	msg, err := d.irvc.SendMessage(ch.ID, prompt, 0, threadRootID)
 	if err != nil {
@@ -288,9 +289,36 @@ func (d *Daemon) handleApprove(w http.ResponseWriter, r *http.Request) {
 		suffix = "Timed out waiting for chat approval."
 	case <-r.Context().Done():
 		_, _ = d.irvc.EditMessage(msg.ID, prompt+"\n\nCanceled.")
+		_, _ = d.recordTrace(TraceEntry{
+			Source:     "daemon",
+			Category:   "approval",
+			Kind:       "approval",
+			Tool:       req.Tool,
+			Summary:    "approval canceled: " + compactSingleLine(req.Command, 64),
+			Command:    req.Command,
+			Cwd:        req.Cwd,
+			Status:     "timeout",
+			DurationMs: time.Since(start).Milliseconds(),
+		})
 		return
 	}
 
 	_, _ = d.irvc.EditMessage(msg.ID, prompt+"\n\n"+suffix)
+	summary := fmt.Sprintf("approval %s: %s", res.Status, compactSingleLine(req.Command, 64))
+	if res.By != "" {
+		summary = fmt.Sprintf("%s by @%s: %s", res.Status, res.By, compactSingleLine(req.Command, 64))
+	}
+	_, _ = d.recordTrace(TraceEntry{
+		Source:     "daemon",
+		Category:   "approval",
+		Kind:       "approval",
+		Tool:       req.Tool,
+		Summary:    summary,
+		Command:    req.Command,
+		Cwd:        req.Cwd,
+		Status:     res.Status,
+		DurationMs: time.Since(start).Milliseconds(),
+		Output:     suffix,
+	})
 	writeJSON(w, http.StatusOK, res)
 }

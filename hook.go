@@ -61,6 +61,19 @@ func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, ou
 	cmd := extractCommandString(args)
 	if opts.EnforceGitTools && cmd != "" {
 		if reason := blockedGitToolReason(cmd); reason != "" {
+			if client != nil {
+				_ = client.RecordTrace(TraceEntry{
+					Source:   "hook:pre",
+					Category: "error",
+					Kind:     "approval",
+					Tool:     input.ToolCall.Name,
+					Summary:  "denied by enforce_git_tools: " + compactSingleLine(cmd, 64),
+					Command:  cmd,
+					Cwd:      input.Cwd,
+					Status:   "denied",
+					Output:   reason,
+				})
+			}
 			return encodeHookJSON(out, preToolHookOutput{
 				Decision: "deny",
 				Reason:   reason,
@@ -118,6 +131,199 @@ func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, ou
 			Reason:   "Chat approval timed out; prompting locally",
 		})
 	}
+}
+
+type postToolHookInput struct {
+	ToolCall struct {
+		ID   string          `json:"id"`
+		Name string          `json:"name"`
+		Args json.RawMessage `json:"args"`
+	} `json:"toolCall"`
+	ToolName     string          `json:"tool_name"`
+	Tool         string          `json:"tool"`
+	ToolInput    json.RawMessage `json:"tool_input"`
+	Args         json.RawMessage `json:"args"`
+	ToolResponse json.RawMessage `json:"toolResponse"`
+	ToolRespAlt  json.RawMessage `json:"tool_response"`
+	Result       json.RawMessage `json:"result"`
+	Output       json.RawMessage `json:"output"`
+	Error        string          `json:"error"`
+	Cwd          string          `json:"cwd"`
+	ExitCode     *int            `json:"exitCode"`
+	ExitCodeAlt  *int            `json:"exit_code"`
+	DurationMs   int64           `json:"durationMs"`
+	DurationAlt  int64           `json:"duration_ms"`
+}
+
+func runPostToolHook(client *DaemonClient, in io.Reader, out io.Writer) error {
+	raw, err := io.ReadAll(io.LimitReader(in, 2*1024*1024))
+	if err != nil {
+		return encodeHookJSON(out, map[string]any{})
+	}
+	var input postToolHookInput
+	if err := json.Unmarshal(raw, &input); err != nil {
+		return encodeHookJSON(out, map[string]any{})
+	}
+
+	toolName := strings.TrimSpace(input.ToolCall.Name)
+	if toolName == "" {
+		toolName = strings.TrimSpace(input.ToolName)
+	}
+	if toolName == "" {
+		toolName = strings.TrimSpace(input.Tool)
+	}
+	if toolName == "" {
+		return encodeHookJSON(out, map[string]any{})
+	}
+
+	rawArgs := input.ToolCall.Args
+	if len(rawArgs) == 0 {
+		rawArgs = input.ToolInput
+	}
+	if len(rawArgs) == 0 {
+		rawArgs = input.Args
+	}
+	var args map[string]any
+	if len(rawArgs) > 0 {
+		_ = json.Unmarshal(rawArgs, &args)
+	}
+
+	cmd := extractToolTarget(toolName, args)
+	cwd := strings.TrimSpace(input.Cwd)
+	if cwd == "" {
+		if v, ok := args["Cwd"].(string); ok {
+			cwd = strings.TrimSpace(v)
+		}
+	}
+
+	respRaw := input.ToolResponse
+	if len(respRaw) == 0 {
+		respRaw = input.ToolRespAlt
+	}
+	if len(respRaw) == 0 {
+		respRaw = input.Result
+	}
+	if len(respRaw) == 0 {
+		respRaw = input.Output
+	}
+	outputText, respExit, respErr := parseHookResponse(respRaw)
+
+	exitCode := input.ExitCode
+	if exitCode == nil {
+		exitCode = input.ExitCodeAlt
+	}
+	if exitCode == nil {
+		exitCode = respExit
+	}
+	errMsg := strings.TrimSpace(input.Error)
+	if errMsg == "" {
+		errMsg = respErr
+	}
+	if exitCode == nil && errMsg != "" {
+		exitCode = parseExitCodeFromError(errMsg)
+	}
+
+	status := "ok"
+	if errMsg != "" || (exitCode != nil && *exitCode != 0) {
+		status = "error"
+	}
+	if errMsg != "" {
+		if outputText == "" {
+			outputText = errMsg
+		} else if !strings.Contains(outputText, errMsg) {
+			outputText = errMsg + "\n" + outputText
+		}
+	}
+
+	durMs := input.DurationMs
+	if durMs == 0 {
+		durMs = input.DurationAlt
+	}
+
+	entry := TraceEntry{
+		Source:     "hook:post",
+		Tool:       toolName,
+		Command:    cmd,
+		Cwd:        cwd,
+		Status:     status,
+		ExitCode:   exitCode,
+		DurationMs: durMs,
+		Output:     outputText,
+	}
+	classifyTrace(&entry)
+
+	if client != nil {
+		_ = client.RecordTrace(entry)
+	}
+	return encodeHookJSON(out, map[string]any{})
+}
+
+func extractToolTarget(toolName string, args map[string]any) string {
+	if cmd := extractCommandString(args); cmd != "" {
+		return cmd
+	}
+	if strings.EqualFold(toolName, "call_mcp_tool") {
+		srv, _ := args["ServerName"].(string)
+		tn, _ := args["ToolName"].(string)
+		if srv != "" && tn != "" {
+			return srv + "/" + tn
+		}
+		if tn != "" {
+			return tn
+		}
+	}
+	if strings.EqualFold(toolName, "invoke_subagent") {
+		role, _ := args["Role"].(string)
+		typ, _ := args["TypeName"].(string)
+		if role != "" && typ != "" {
+			return fmt.Sprintf("%s (%s)", role, typ)
+		}
+		if role != "" {
+			return role
+		}
+		if typ != "" {
+			return typ
+		}
+	}
+	for _, key := range []string{"Path", "TargetFile", "path", "file_path", "Uri", "url", "query", "SearchPath", "DirectoryPath"} {
+		if v, ok := args[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func parseHookResponse(raw json.RawMessage) (string, *int, string) {
+	if len(raw) == 0 {
+		return "", nil, ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s), nil, ""
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return strings.TrimSpace(string(raw)), nil, ""
+	}
+	var exitCode *int
+	for _, k := range []string{"exitCode", "exit_code", "code"} {
+		if v, ok := obj[k].(float64); ok {
+			n := int(v)
+			exitCode = &n
+			break
+		}
+	}
+	var errMsg string
+	if v, ok := obj["error"].(string); ok {
+		errMsg = strings.TrimSpace(v)
+	}
+	var parts []string
+	for _, k := range []string{"output", "stdout", "stderr", "content", "text", "result", "message"} {
+		if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+			parts = append(parts, strings.TrimSpace(v))
+		}
+	}
+	return strings.Join(parts, "\n"), exitCode, errMsg
 }
 
 func runStopHook(client *DaemonClient, in io.Reader, out io.Writer) error {

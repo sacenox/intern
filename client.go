@@ -16,7 +16,9 @@ import (
 
 type DaemonClient struct {
 	socketPath string
+	source     string
 	http       *http.Client
+	traceHTTP  *http.Client
 	streamHTTP *http.Client
 }
 
@@ -31,10 +33,23 @@ func newDaemonClient(socketPath string) *DaemonClient {
 			Transport: &http.Transport{DialContext: dial},
 			Timeout:   30 * time.Second,
 		},
+		traceHTTP: &http.Client{
+			Transport: &http.Transport{DialContext: dial},
+			Timeout:   1500 * time.Millisecond,
+		},
 		streamHTTP: &http.Client{
 			Transport: &http.Transport{DialContext: dial},
 		},
 	}
+}
+
+func (c *DaemonClient) withSource(src string) *DaemonClient {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	cp.source = src
+	return &cp
 }
 
 func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqBody any, out any) error {
@@ -52,6 +67,9 @@ func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqB
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.source != "" {
+		req.Header.Set("X-Intern-Source", c.source)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -179,6 +197,49 @@ func (c *DaemonClient) MarkRead(channelID int64) error {
 
 func (c *DaemonClient) Typing(channelID int64) error {
 	return c.doJSON(http.MethodPost, "/typing", map[string]any{"channelId": channelID}, nil)
+}
+
+func (c *DaemonClient) RecordTrace(entry TraceEntry) error {
+	if c == nil {
+		return nil
+	}
+	return c.doJSONWith(c.traceHTTP, http.MethodPost, "/traces", entry, nil)
+}
+
+func (c *DaemonClient) Traces(since int64, limit int) ([]QueueEvent, []TraceEntry, error) {
+	q := url.Values{}
+	if since > 0 {
+		q.Set("since", fmt.Sprintf("%d", since))
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	path := "/traces"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var resp struct {
+		Events []QueueEvent `json:"events"`
+		Traces []TraceEntry `json:"traces"`
+	}
+	err := c.doJSON(http.MethodGet, path, nil, &resp)
+	return resp.Events, resp.Traces, err
+}
+
+func (c *DaemonClient) StreamTraces(ctx context.Context) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://intern/traces/stream", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.streamHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("daemon trace stream returned %d", resp.StatusCode)
+	}
+	return resp, nil
 }
 
 func (c *DaemonClient) Watch(once bool, channel string, out io.Writer) error {

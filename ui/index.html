@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en" data-mode="light" data-palette="warm" data-font="figtree">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>intern</title>
+  <script>
+    (function () {
+      var modes = { light: 1, dark: 1 };
+      var palettes = { warm: 1, neutral: 1, cold: 1 };
+      var fonts = { figtree: 1, system: 1, mono: 1 };
+      var root = document.documentElement;
+      try {
+        var raw = localStorage.getItem('intern.ui.prefs');
+        if (raw) {
+          var p = JSON.parse(raw);
+          if (p && typeof p === 'object') {
+            if (modes[p.mode]) root.setAttribute('data-mode', p.mode);
+            if (palettes[p.palette]) root.setAttribute('data-palette', p.palette);
+            if (fonts[p.font]) root.setAttribute('data-font', p.font);
+            var sz = Number(p.fontSize);
+            if (sz >= 14 && sz <= 20) root.style.setProperty('--base-size', sz + 'px');
+            var sw = Number(p.sidebarWidth);
+            if (sw >= 220 && sw <= 480) root.style.setProperty('--sidebar-width', sw + 'px');
+            var iw = Number(p.inspectorWidth);
+            if (iw >= 300 && iw <= 720) root.style.setProperty('--inspector-width', iw + 'px');
+            if (p.sidebarCollapsed === true) root.setAttribute('data-sidebar-collapsed', 'true');
+          }
+        }
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-group">
+      <button type="button" id="sidebar-toggle" class="btn-ghost" aria-label="Toggle tasks sidebar" aria-expanded="true">Tasks</button>
+      <span class="brand">intern</span>
+      <span id="live-status" class="live-status" data-live="false">
+        <span class="live-mark" aria-hidden="true"></span>
+        <span id="live-label">Offline</span>
+      </span>
+    </div>
+    <div class="topbar-group display-anchor">
+      <button type="button" id="display-toggle" class="btn-ghost" aria-expanded="false" aria-controls="display-popover">Display</button>
+      <div id="display-popover" class="popover" role="dialog" aria-label="Display settings" hidden>
+        <div class="popover-row">
+          <span class="popover-label">Mode</span>
+          <div class="seg" role="group" aria-label="Color mode">
+            <button type="button" class="seg-btn" data-pref="mode" data-val="light">Light</button>
+            <button type="button" class="seg-btn" data-pref="mode" data-val="dark">Dark</button>
+          </div>
+        </div>
+        <div class="popover-row">
+          <span class="popover-label">Palette</span>
+          <div class="seg" role="group" aria-label="Palette temperature">
+            <button type="button" class="seg-btn" data-pref="palette" data-val="warm">Warm</button>
+            <button type="button" class="seg-btn" data-pref="palette" data-val="neutral">Neutral</button>
+            <button type="button" class="seg-btn" data-pref="palette" data-val="cold">Cold</button>
+          </div>
+        </div>
+        <div class="popover-row">
+          <span class="popover-label">Font</span>
+          <div class="seg" role="group" aria-label="Font family">
+            <button type="button" class="seg-btn" data-pref="font" data-val="figtree">Figtree</button>
+            <button type="button" class="seg-btn" data-pref="font" data-val="system">System</button>
+            <button type="button" class="seg-btn" data-pref="font" data-val="mono">Mono</button>
+          </div>
+        </div>
+        <div class="popover-row">
+          <span class="popover-label">Text size</span>
+          <div class="size-stepper" role="group" aria-label="Text size">
+            <button type="button" id="font-dec" class="step-btn" aria-label="Decrease text size">-</button>
+            <span id="font-size-value" class="size-value">15px</span>
+            <button type="button" id="font-inc" class="step-btn" aria-label="Increase text size">+</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <div id="workspace" class="workspace">
+    <div id="mobile-scrim" class="scrim" hidden></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="Tasks">
+      <div class="sidebar-top">
+        <div class="search-wrap">
+          <input id="task-search" class="search-input" type="search" placeholder="Filter tasks, PRs, commands" autocomplete="off" spellcheck="false">
+        </div>
+      </div>
+      <div id="task-list" class="task-list" role="listbox" aria-label="Task list"></div>
+    </aside>
+
+    <div id="sidebar-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize tasks sidebar" tabindex="0"></div>
+
+    <main id="review-pane" class="review-pane">
+      <div id="empty-state" class="empty-state" hidden></div>
+      <div id="task-view" class="task-view" hidden>
+        <section id="task-header" class="task-header"></section>
+        <section id="effects-section" class="effects-section" hidden></section>
+        <div id="filter-bar" class="filter-bar" role="tablist" aria-label="Trace filter"></div>
+        <section id="timeline" class="timeline" aria-label="Trace timeline"></section>
+      </div>
+    </main>
+
+    <div id="inspector-resizer" class="resizer" role="separator" aria-orientation="vertical" aria-label="Resize inspector pane" tabindex="0" hidden></div>
+
+    <aside id="inspector" class="inspector" aria-label="Trace inspector" hidden>
+      <div class="inspector-head">
+        <div id="inspector-title" class="inspector-title"></div>
+        <div class="inspector-actions">
+          <button type="button" id="inspector-expand" class="btn-ghost">Full view</button>
+          <button type="button" id="inspector-close" class="btn-ghost" aria-label="Close inspector">Close</button>
+        </div>
+      </div>
+      <div id="inspector-body" class="inspector-body"></div>
+    </aside>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
