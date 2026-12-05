@@ -33,6 +33,9 @@ type Config struct {
 	Users                       map[string]UserIdentity `json:"users,omitempty"`
 	EnforceGitTools             bool                    `json:"enforce_git_tools,omitempty"`
 	UIListen                    string                  `json:"ui_listen,omitempty"`
+	WatchContext                *bool                   `json:"watch_context,omitempty"`
+	ContextInitialLimit         int                     `json:"context_initial_limit,omitempty"`
+	ContextMaxMessages          int                     `json:"context_max_messages,omitempty"`
 	Token                       string                  `json:"-"`
 }
 
@@ -128,6 +131,19 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_UI_LISTEN")); v != "" {
 		cfg.UIListen = v
+	}
+	if v, ok := parseEnvBool("INTERN_WATCH_CONTEXT"); ok {
+		cfg.WatchContext = &v
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_INITIAL_LIMIT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.ContextInitialLimit = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_MAX_MESSAGES")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.ContextMaxMessages = n
+		}
 	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
 
@@ -252,6 +268,34 @@ func (c Config) canApprove(username string) bool {
 
 func (c Config) allowsChannel(ch IrvcChannel) bool {
 	return c.allowsEvent("mention", ch, "")
+}
+
+func (c Config) allowsChannelOrDM(ch IrvcChannel, author string) bool {
+	if ch.Type == "dm" {
+		return c.allowsEvent("dm", ch, author)
+	}
+	return c.allowsChannel(ch)
+}
+
+func (c Config) watchContextEnabled() bool {
+	if c.WatchContext == nil {
+		return true
+	}
+	return *c.WatchContext
+}
+
+func (c Config) contextInitialLimit() int {
+	if c.ContextInitialLimit > 0 {
+		return c.ContextInitialLimit
+	}
+	return defaultContextInitialLimit
+}
+
+func (c Config) contextMaxMessages() int {
+	if c.ContextMaxMessages > 0 {
+		return c.ContextMaxMessages
+	}
+	return defaultContextMaxMessages
 }
 
 func (c Config) coAuthorFor(username string) string {

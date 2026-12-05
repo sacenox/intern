@@ -300,6 +300,7 @@ def main():
                 {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "intern_reply", "arguments": {"channel_id": 1, "body": "on it", "reply_to_id": mention_msg["id"]}}},
                 {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "intern_upload", "arguments": {"channel_id": dm_id, "path": png_path, "caption": "proof"}}},
                 {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "intern_typing", "arguments": {"channel_id": 1}}},
+                {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "intern_catchup", "arguments": {"channel_id": 1, "peek": True}}},
             ]
             mcp_in = "\n".join(json.dumps(r) for r in requests) + "\n"
             mcp_out, mcp_err = mcp_proc.communicate(mcp_in, timeout=10)
@@ -311,7 +312,9 @@ def main():
                 if "result" in resp and isinstance(resp["result"], dict):
                     assert not resp["result"].get("isError", False), resp
             tool_names = [t["name"] for t in responses[1]["result"]["tools"]]
-            assert "intern_thread" in tool_names and "intern_reply" in tool_names, tool_names
+            assert "intern_thread" in tool_names and "intern_reply" in tool_names and "intern_catchup" in tool_names, tool_names
+            catchup_payload = json.loads(responses[9]["result"]["content"][0]["text"])
+            assert any(m["id"] == non_mention["id"] for m in catchup_payload["messages"]), catchup_payload
             print(f"8. MCP stdio round-trip passed ({len(tool_names)} tools, no token in MCP env)")
 
             pre_tool_payload = json.dumps(
@@ -477,12 +480,92 @@ def main():
             stream_proc.terminate()
             stream_proc.wait(timeout=5)
             stream_proc = None
+
+            peek_json = json.loads(subprocess.check_output([intern_bin, "catchup", "1", "--peek", "--json"], env=cli_env, text=True))
+            assert any(m["id"] == non_mention["id"] for m in peek_json["messages"]), peek_json
+
+            _, _, chat_a = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "missed context message A"},
+                headers=human_hdrs,
+            )
+            _, _, old_thread_reply = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "new reply on older thread", "threadRootId": mention_msg["id"]},
+                headers=bob_hdrs,
+            )
+            _, _, wakeup_mention = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "@intern catch up on everything above"},
+                headers=human_hdrs,
+            )
+            _, _, post_mention_followup = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "follow-up right after mention without ping"},
+                headers=human_hdrs,
+            )
+            wait_for(
+                lambda: json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)).get("unreadEvents", 0) >= 1,
+                desc="wakeup mention queued",
+            )
+            ctx_out = subprocess.check_output([intern_bin, "watch", "--once"], env=cli_env, text=True)
+            assert f'EVENT mention #5 channel=1("general") scope=shared msg={wakeup_mention["id"]}' in ctx_out, ctx_out
+            assert "CONTEXT channel=1(" in ctx_out and "END CONTEXT" in ctx_out, ctx_out
+            assert "regular chat without mention" in ctx_out, ctx_out
+            assert "missed context message A" in ctx_out, ctx_out
+            assert "new reply on older thread" in ctx_out, ctx_out
+            assert "follow-up right after mention without ping" in ctx_out, ctx_out
+
+            empty_catchup = json.loads(subprocess.check_output([intern_bin, "catchup", "1", "--json"], env=cli_env, text=True))
+            assert empty_catchup["totalMessages"] == 0 and empty_catchup["latestId"] >= post_mention_followup["id"], empty_catchup
+
+            bulk_ids = []
+            for i in range(115):
+                _, _, bm = json_req(
+                    "POST",
+                    f"{irvc_url}/api/channels/1/messages",
+                    {"body": f"bulk page test {i}"},
+                    headers=human_hdrs,
+                )
+                bulk_ids.append(bm["id"])
+            paginated = json.loads(subprocess.check_output([intern_bin, "catchup", "1", "--json"], env=cli_env, text=True))
+            assert len(paginated["messages"]) == 115, len(paginated["messages"])
+            assert paginated["messages"][0]["id"] == bulk_ids[0] and paginated["messages"][-1]["id"] == bulk_ids[-1], paginated
+            hist_since = subprocess.check_output(
+                [intern_bin, "history", "1", "--since", str(bulk_ids[0]), "--limit", "120"],
+                env=cli_env,
+                text=True,
+            ).strip().splitlines()
+            assert len(hist_since) == 114, len(hist_since)
+            print("11. conversation tracking, active thread catch-up, watch CONTEXT block, and >100-msg pagination passed")
+
             intern_proc.terminate()
             intern_stdout, intern_stderr = intern_proc.communicate(timeout=5)
             intern_proc = None
             assert intern_stdout == "", f"daemon wrote to stdout: {intern_stdout!r}"
             assert "connected to" in intern_stderr and "queued dm #1" in intern_stderr, intern_stderr
-            print("11. daemon stdout clean, stderr logs clean")
+
+            intern_proc = subprocess.Popen(
+                [intern_bin, "daemon"],
+                env=daemon_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            wait_for(
+                lambda: json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)).get("connected"),
+                desc="intern daemon reconnected after restart",
+            )
+            after_restart = json.loads(subprocess.check_output([intern_bin, "catchup", "1", "--json"], env=cli_env, text=True))
+            assert after_restart["sinceId"] == bulk_ids[-1] and after_restart["totalMessages"] == 0, after_restart
+            intern_proc.terminate()
+            intern_proc.communicate(timeout=5)
+            intern_proc = None
+            print("12. daemon restart preserved per-channel cursors; stdout and stderr logs clean")
 
             size_mb = os.path.getsize(intern_bin) / (1024 * 1024)
             total_s = time.monotonic() - t0

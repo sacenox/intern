@@ -114,7 +114,7 @@ func (c *DaemonClient) Channels() ([]IrvcChannel, error) {
 	return chs, err
 }
 
-func (c *DaemonClient) History(channelID int64, limit int, before int64) ([]IrvcMessage, bool, error) {
+func (c *DaemonClient) History(channelID int64, limit int, before int64, since int64) ([]IrvcMessage, bool, error) {
 	q := url.Values{}
 	q.Set("channel", fmt.Sprintf("%d", channelID))
 	if limit > 0 {
@@ -123,12 +123,32 @@ func (c *DaemonClient) History(channelID int64, limit int, before int64) ([]Irvc
 	if before > 0 {
 		q.Set("before", fmt.Sprintf("%d", before))
 	}
+	if since > 0 {
+		q.Set("since", fmt.Sprintf("%d", since))
+	}
 	var resp struct {
 		Messages []IrvcMessage `json:"messages"`
 		HasMore  bool          `json:"hasMore"`
 	}
 	err := c.doJSON(http.MethodGet, "/history?"+q.Encode(), nil, &resp)
 	return resp.Messages, resp.HasMore, err
+}
+
+func (c *DaemonClient) Catchup(channelID int64, sinceID int64, hasSince bool, limit int, peek bool) (CatchupResult, error) {
+	q := url.Values{}
+	q.Set("channel", fmt.Sprintf("%d", channelID))
+	if hasSince {
+		q.Set("since", fmt.Sprintf("%d", sinceID))
+	}
+	if limit > 0 {
+		q.Set("limit", fmt.Sprintf("%d", limit))
+	}
+	if peek {
+		q.Set("peek", "1")
+	}
+	var res CatchupResult
+	err := c.doJSON(http.MethodGet, "/catchup?"+q.Encode(), nil, &res)
+	return res, err
 }
 
 func (c *DaemonClient) Thread(messageID int64) (IrvcMessage, []IrvcMessage, error) {
@@ -242,13 +262,16 @@ func (c *DaemonClient) StreamTraces(ctx context.Context) (*http.Response, error)
 	return resp, nil
 }
 
-func (c *DaemonClient) Watch(once bool, channel string, out io.Writer) error {
+func (c *DaemonClient) Watch(once bool, channel string, noContext bool, out io.Writer) error {
 	q := url.Values{}
 	if once {
 		q.Set("once", "1")
 	}
 	if channel != "" {
 		q.Set("channel", channel)
+	}
+	if noContext {
+		q.Set("context", "0")
 	}
 	path := "/watch"
 	if encoded := q.Encode(); encoded != "" {

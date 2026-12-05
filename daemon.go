@@ -54,21 +54,22 @@ type ActiveContext struct {
 }
 
 type Daemon struct {
-	cfg         Config
-	irvc        *IrvcClient
-	queue       *EventQueue
-	traces      *TraceStore
-	approvals   *approvalHub
-	logger      *log.Logger
-	watchers    atomic.Int64
-	mu          sync.RWMutex
-	connected   bool
-	self        IrvcUser
-	lastError   string
-	channels    map[int64]IrvcChannel
-	ws          *wsConn
-	lastEvent   QueueEvent
-	lastEventAt time.Time
+	cfg          Config
+	irvc         *IrvcClient
+	queue        *EventQueue
+	channelState *ChannelStore
+	traces       *TraceStore
+	approvals    *approvalHub
+	logger       *log.Logger
+	watchers     atomic.Int64
+	mu           sync.RWMutex
+	connected    bool
+	self         IrvcUser
+	lastError    string
+	channels     map[int64]IrvcChannel
+	ws           *wsConn
+	lastEvent    QueueEvent
+	lastEventAt  time.Time
 }
 
 func runDaemon(cfg Config) error {
@@ -82,19 +83,24 @@ func runDaemon(cfg Config) error {
 	if err != nil {
 		return err
 	}
+	cs, err := openChannelStore(cfg.StateDir)
+	if err != nil {
+		return err
+	}
 	tr, err := openTraceStore(cfg.StateDir)
 	if err != nil {
 		return err
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	d := &Daemon{
-		cfg:       cfg,
-		irvc:      newIrvcClient(cfg.IrvcURL, cfg.Token),
-		queue:     q,
-		traces:    tr,
-		approvals: newApprovalHub(),
-		logger:    logger,
-		channels:  map[int64]IrvcChannel{},
+		cfg:          cfg,
+		irvc:         newIrvcClient(cfg.IrvcURL, cfg.Token),
+		queue:        q,
+		channelState: cs,
+		traces:       tr,
+		approvals:    newApprovalHub(),
+		logger:       logger,
+		channels:     map[int64]IrvcChannel{},
 	}
 
 	ln, err := listenUnix(cfg.SocketPath)
@@ -112,6 +118,7 @@ func runDaemon(cfg Config) error {
 	mux.HandleFunc("GET /watch", d.handleWatch)
 	mux.HandleFunc("GET /channels", d.handleChannels)
 	mux.HandleFunc("GET /history", d.handleHistory)
+	mux.HandleFunc("GET /catchup", d.handleCatchup)
 	mux.HandleFunc("GET /thread", d.handleThread)
 	mux.HandleFunc("POST /reply", d.handleReply)
 	mux.HandleFunc("POST /react", d.handleReact)
@@ -407,6 +414,11 @@ func (d *Daemon) handleWSEvent(me IrvcUser, ev IrvcWSEvent) {
 		if !ok {
 			return
 		}
+		if d.channelState != nil && ev.Message.ThreadRootID > 0 && d.cfg.allowsChannelOrDM(ch, ev.Message.Username) {
+			if err := d.channelState.NoteThreadActivity(ch.ID, ev.Message.ThreadRootID, ev.Message.ID); err != nil {
+				d.logger.Printf("channel state error: %v", err)
+			}
+		}
 		if d.approvals.resolveByReply(ch, *ev.Message, me.Username, d.cfg.canApprove) {
 			return
 		}
@@ -660,6 +672,13 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 	}
 	once := r.URL.Query().Get("once") == "1"
 	channelFilter := strings.TrimSpace(r.URL.Query().Get("channel"))
+	includeContext := d.cfg.watchContextEnabled()
+	switch strings.TrimSpace(r.URL.Query().Get("context")) {
+	case "0", "false":
+		includeContext = false
+	case "1", "true":
+		includeContext = true
+	}
 
 	d.watchers.Add(1)
 	defer d.watchers.Add(-1)
@@ -673,12 +692,33 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 	defer unsub()
 
 	var lastSeq int64
-	emit := func(ev QueueEvent) error {
+	emit := func(ev QueueEvent, maxContextID int64) error {
 		if ev.Seq <= lastSeq {
 			return nil
 		}
 		if _, err := io.WriteString(w, formatWatchLine(ev)+"\n"); err != nil {
 			return err
+		}
+		if includeContext {
+			res, err := d.catchUpChannel(catchupOpts{
+				ChannelID:           ev.ChannelID,
+				MaxID:               maxContextID,
+				TriggerThreadRootID: ev.ThreadRootID,
+			})
+			if err == nil {
+				if d.channelState != nil && ev.MessageID > res.LatestID {
+					_ = d.channelState.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
+				}
+				if shouldEmitWatchContext(ev, res) {
+					if block := formatContextBlock(res); block != "" {
+						if _, err := io.WriteString(w, block); err != nil {
+							return err
+						}
+					}
+				}
+			} else if d.channelState != nil {
+				_ = d.channelState.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
+			}
 		}
 		flusher.Flush()
 		lastSeq = ev.Seq
@@ -687,8 +727,15 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if len(backlog) > 0 {
-		for _, ev := range backlog {
-			if err := emit(ev); err != nil {
+		for i, ev := range backlog {
+			var maxID int64
+			for j := i + 1; j < len(backlog); j++ {
+				if backlog[j].ChannelID == ev.ChannelID && backlog[j].MessageID > ev.MessageID {
+					maxID = ev.MessageID
+					break
+				}
+			}
+			if err := emit(ev, maxID); err != nil {
 				return
 			}
 		}
@@ -705,7 +752,7 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 			if !matchesChannel(ev, channelFilter) {
 				continue
 			}
-			if err := emit(ev); err != nil {
+			if err := emit(ev, 0); err != nil {
 				return
 			}
 			if once {
@@ -731,19 +778,65 @@ func (d *Daemon) handleHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > 100 {
-		limit = 30
-	}
 	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	msgs, hasMore, err := d.irvc.Messages(chID, before)
+	since, _ := strconv.ParseInt(r.URL.Query().Get("since"), 10, 64)
+	if limit <= 0 {
+		if since > 0 {
+			limit = d.cfg.contextMaxMessages()
+		} else {
+			limit = 30
+		}
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	msgs, _, hasMore, _, err := fetchMessagesPaginated(d.irvc, chID, before, since, limit)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	if len(msgs) > limit {
-		msgs = msgs[len(msgs)-limit:]
+	if msgs == nil {
+		msgs = []IrvcMessage{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"messages": msgs, "hasMore": hasMore})
+}
+
+func (d *Daemon) handleCatchup(w http.ResponseWriter, r *http.Request) {
+	chID, err := strconv.ParseInt(r.URL.Query().Get("channel"), 10, 64)
+	if err != nil || chID <= 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("channel must be a positive integer"))
+		return
+	}
+	opts := catchupOpts{
+		ChannelID: chID,
+		Peek:      r.URL.Query().Get("peek") == "1" || r.URL.Query().Get("peek") == "true",
+	}
+	if rawSince := strings.TrimSpace(r.URL.Query().Get("since")); rawSince != "" {
+		sinceID, err := strconv.ParseInt(rawSince, 10, 64)
+		if err != nil || sinceID < 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("since must be a non-negative integer"))
+			return
+		}
+		opts.SinceID = sinceID
+		opts.HasExplicitSince = true
+	}
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		limit, err := strconv.Atoi(rawLimit)
+		if err != nil || limit <= 0 {
+			writeErr(w, http.StatusBadRequest, errors.New("limit must be a positive integer"))
+			return
+		}
+		if limit > 500 {
+			limit = 500
+		}
+		opts.Limit = limit
+	}
+	res, err := d.catchUpChannel(opts)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (d *Daemon) handleThread(w http.ResponseWriter, r *http.Request) {
@@ -933,6 +1026,23 @@ func (d *Daemon) handleRead(w http.ResponseWriter, r *http.Request) {
 	if err := d.irvc.MarkRead(req.ChannelID); err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
+	}
+	if d.channelState != nil {
+		var latestID, latestAt int64
+		if msgs, _, err := d.irvc.Messages(req.ChannelID, 0); err == nil && len(msgs) > 0 {
+			latest := msgs[len(msgs)-1]
+			latestID = latest.ID
+			latestAt = latest.CreatedAt
+		}
+		cur := d.channelState.Get(req.ChannelID)
+		for _, activeID := range cur.ActiveThreads {
+			if activeID > latestID {
+				latestID = activeID
+			}
+		}
+		if latestID > 0 {
+			_ = d.channelState.MarkSeen(req.ChannelID, latestID, latestAt)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

@@ -52,14 +52,29 @@ var mcpTools = []mcpTool{
 		},
 	},
 	{
-		Name:        "intern_history",
-		Description: "Read recent messages from an irvc channel or DM.",
+		Name:        "intern_catchup",
+		Description: "Read all unread messages and active thread replies in an irvc channel or DM since intern last saw it, advancing the per-channel read cursor unless peek is true.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"channel_id": map[string]any{"type": "integer", "description": "Channel or DM id"},
-				"limit":      map[string]any{"type": "integer", "description": "Number of recent messages (default 30, max 100)"},
+				"since":      map[string]any{"type": "integer", "description": "Optional message id override instead of stored last-seen cursor"},
+				"limit":      map[string]any{"type": "integer", "description": "Optional max top-level messages to return (up to 500)"},
+				"peek":       map[string]any{"type": "boolean", "description": "If true, read without advancing the stored cursor"},
+			},
+			"required": []string{"channel_id"},
+		},
+	},
+	{
+		Name:        "intern_history",
+		Description: "Read recent messages from an irvc channel or DM, paginating automatically across pages when needed.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"channel_id": map[string]any{"type": "integer", "description": "Channel or DM id"},
+				"limit":      map[string]any{"type": "integer", "description": "Number of recent messages (default 30, max 500)"},
 				"before":     map[string]any{"type": "integer", "description": "Optional message id cursor for older messages"},
+				"since":      map[string]any{"type": "integer", "description": "Optional message id floor to return only newer messages"},
 			},
 			"required": []string{"channel_id"},
 		},
@@ -229,16 +244,32 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 		out, err = client.Status()
 	case "intern_channels":
 		out, err = client.Channels()
+	case "intern_catchup":
+		var args struct {
+			ChannelID int64  `json:"channel_id"`
+			Since     *int64 `json:"since"`
+			Limit     int    `json:"limit"`
+			Peek      bool   `json:"peek"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			var sinceID int64
+			hasSince := args.Since != nil
+			if hasSince {
+				sinceID = *args.Since
+			}
+			out, err = client.Catchup(args.ChannelID, sinceID, hasSince, args.Limit, args.Peek)
+		}
 	case "intern_history":
 		var args struct {
 			ChannelID int64 `json:"channel_id"`
 			Limit     int   `json:"limit"`
 			Before    int64 `json:"before"`
+			Since     int64 `json:"since"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
 			var msgs []IrvcMessage
 			var hasMore bool
-			msgs, hasMore, err = client.History(args.ChannelID, args.Limit, args.Before)
+			msgs, hasMore, err = client.History(args.ChannelID, args.Limit, args.Before, args.Since)
 			out = map[string]any{"messages": msgs, "hasMore": hasMore}
 		}
 	case "intern_thread":

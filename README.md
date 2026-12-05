@@ -6,9 +6,9 @@ Headless chat bridge and MCP sidecar that lets any coding agent act as a general
 
 ## Architecture
 
-- `intern daemon` holds `INTERN_IRVC_TOKEN`, stays connected to `irvc` over `/api/ws`, catches up unread DMs and direct `@intern` mentions on start and reconnect, appends each event to `$XDG_STATE_HOME/intern/events.jsonl` and each trace to `$XDG_STATE_HOME/intern/traces.jsonl`, and serves a local Unix socket at `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
-- `intern watch` streams one `EVENT` line per incoming message (`--once` drains any unread backlog as a batch or waits for the next event, then exits). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks delivery so events arriving between `--once` runs are never dropped.
-- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `active`, `commit`, `pr`, `hook`, `ui`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
+- `intern daemon` holds `INTERN_IRVC_TOKEN`, stays connected to `irvc` over `/api/ws`, catches up unread DMs and direct `@intern` mentions on start and reconnect, tracks per-channel read cursors and active thread replies in `$XDG_STATE_HOME/intern/channels.json`, appends each event to `$XDG_STATE_HOME/intern/events.jsonl` and each trace to `$XDG_STATE_HOME/intern/traces.jsonl`, and serves a local Unix socket at `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
+- `intern watch` streams one `EVENT` line per incoming message followed by a `CONTEXT ... END CONTEXT` block whenever unread channel messages, active thread replies, an older thread root, or a truncated message body exist since the channel's last-seen cursor (`--once` drains any unread backlog as a batch or waits for the next event, then exits; `--no-context` omits context blocks). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks event delivery so events arriving between `--once` runs are never dropped.
+- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern catchup`, `reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `active`, `commit`, `pr`, `hook`, `ui`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
 - `intern ui` serves a local read-only web view (default `127.0.0.1:7337`) that groups `traces.jsonl` under their triggering `events.jsonl` chat requests, promotes external side effects (GitHub PRs and issues, git pushes and commits, SSH commands, MCP calls, approvals, chat replies, and failures), and streams live updates over SSE when the daemon is running. It also works offline directly against `$XDG_STATE_HOME/intern`.
 
 ## Install
@@ -129,6 +129,9 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
 | `users` | none | none | Map of chat usernames to `{"name", "email"}` used by `intern commit` for `Co-Authored-By` trailers |
 | `enforce_git_tools` | `INTERN_ENFORCE_GIT_TOOLS` | none | When true, `intern hook pre-tool` denies raw `git commit` and `gh pr create` in favor of `intern commit` and `intern pr` |
+| `watch_context` | `INTERN_WATCH_CONTEXT` | `--no-context` | Attach unread channel and thread context blocks to `intern watch` events (default `true`) |
+| `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages loaded on a channel's first catch-up before a cursor exists (default `50`) |
+| `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up once a cursor exists (default `200`) |
 | none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |
 
 ## Development

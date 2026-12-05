@@ -27,17 +27,24 @@ description: Act as the user's generalist coding intern over irvc chat. Use when
 
 	- Pass `--channel <id-or-name>` only when watching a single channel. Omit it when acting as a generalist intern across all channels and DMs.
 
-Each matching event prints one line:
+Each matching event prints one `EVENT` line. When missed messages, active thread replies, an older thread root, or a truncated message body exist since `intern` last saw that channel, `intern watch` prints a `CONTEXT ... END CONTEXT` block immediately after the `EVENT` line and advances the per-channel read cursor in `channels.json`:
 
 ```text
 EVENT dm #1 channel=2("alice") scope=private msg=14 by="alice" "check why tests failed"
 EVENT mention #2 channel=1("general") scope=shared msg=15 reply_to=10 thread=8 by="alice" "@intern look at my-app"
+CONTEXT channel=1("general") since=7 latest=15 messages=3 threads=1
+8	alice	[thread_root replies=2]	my-app fails on startup
+  10	bob	[thread=8]	stack trace points at config loader
+  15	alice	[reply_to=10(@bob) thread=8]	@intern look at my-app
+END CONTEXT
 ```
+
+Pass `--no-context` only if you want bare `EVENT` lines without unread channel context.
 
 ## Handle an incoming message
 
 1. Send `intern_typing` (or `intern typing <channel_id>`) and optionally toggle `👍` with `intern_react` on `msg` so the user knows you picked it up.
-2. Read full context before acting: call `intern_history` for the channel, and call `intern_thread` (or `intern thread <thread_id>`) when `thread=<id>` is present.
+2. Read the `CONTEXT` block emitted by `intern watch`. If `CONTEXT` notes `truncated=true`, or you want to check for follow-up messages mid-task, call `intern_catchup` (or `intern catchup <channel_id>`). Use `intern_history` (with `--since` or `--before`) and `intern_thread` when you need older history beyond the unread window.
 3. Respect `scope=shared` versus `scope=private`. In `scope=shared` channels, never post local machine paths, hostnames, login names, or private operational details.
 4. Keep the watching conversation thin. For multi-step coding, debugging, or QA work, delegate the task to an isolated subagent and keep `intern watch --once` armed so chat stays responsive while work runs.
 5. Reply with `intern_reply` (or `intern reply <channel_id> [--reply-to ID] [--thread ID] <message>`). Replies mark the channel read automatically:

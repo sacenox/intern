@@ -17,12 +17,15 @@ Usage:
 
 Commands:
   daemon                                                connect to irvc and serve local Unix socket
-  watch [--once] [--channel <id|name>]                  stream incoming chat events, one line per event
+  watch [--once] [--channel <id|name>] [--no-context]   stream incoming chat events and unread channel context
   mcp                                                   run the stdio MCP server
   status                                                print daemon status as JSON
   active                                                print active chat event and resolved co-author as JSON
   channels                                              list channels and DMs
-  history <channel_id> [--limit N] [--before ID]        print recent messages in a channel or DM
+  catchup <channel_id> [--since ID] [--limit N] [--peek] [--json]
+                                                        print unread messages and thread replies since last seen
+  history <channel_id> [--limit N] [--before ID] [--since ID]
+                                                        print recent messages in a channel or DM
   thread <message_id>                                   print a thread root and its replies
   reply <channel_id> [--reply-to ID] [--thread ID] ...  send a message and mark the channel read
   react <message_id> <+1|-1|heart|laugh>                toggle a reaction on a message
@@ -109,10 +112,11 @@ func runCLI(args []string) error {
 		wfs := flag.NewFlagSet("intern watch", flag.ContinueOnError)
 		once := wfs.Bool("once", false, "")
 		channel := wfs.String("channel", "", "")
+		noContext := wfs.Bool("no-context", false, "")
 		if err := wfs.Parse(rest[1:]); err != nil {
 			return err
 		}
-		return client.Watch(*once, *channel, os.Stdout)
+		return client.Watch(*once, *channel, *noContext, os.Stdout)
 	case "mcp":
 		return runMCP(client, os.Stdin, os.Stdout)
 	case "status":
@@ -136,21 +140,58 @@ func runCLI(args []string) error {
 			fmt.Printf("%d\t%s\t%s\tscope=%s\tunread=%d\n", ch.ID, ch.Type, ch.Name, cfg.channelScope(ch), ch.Unread)
 		}
 		return nil
+	case "catchup":
+		if len(rest) < 2 {
+			return errors.New("usage: intern catchup <channel_id> [--since ID] [--limit N] [--peek] [--json]")
+		}
+		chID, err := parseID(rest[1], "channel_id")
+		if err != nil {
+			return err
+		}
+		cfs := flag.NewFlagSet("intern catchup", flag.ContinueOnError)
+		since := cfs.Int64("since", -1, "")
+		limit := cfs.Int("limit", 0, "")
+		peek := cfs.Bool("peek", false, "")
+		asJSON := cfs.Bool("json", false, "")
+		if err := cfs.Parse(rest[2:]); err != nil {
+			return err
+		}
+		hasSince := *since >= 0
+		sinceVal := int64(0)
+		if hasSince {
+			sinceVal = *since
+		}
+		res, err := client.Catchup(chID, sinceVal, hasSince, *limit, *peek)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(res)
+		}
+		for _, line := range formatCatchupLines(res) {
+			fmt.Println(line)
+		}
+		if res.Truncated && len(res.Messages) > 0 {
+			fmt.Printf("... more unread messages exist; run: intern history %d --before %d --since %d\n",
+				res.ChannelID, res.Messages[0].ID, res.SinceID)
+		}
+		return nil
 	case "history":
 		if len(rest) < 2 {
-			return errors.New("usage: intern history <channel_id> [--limit N] [--before ID]")
+			return errors.New("usage: intern history <channel_id> [--limit N] [--before ID] [--since ID]")
 		}
 		chID, err := parseID(rest[1], "channel_id")
 		if err != nil {
 			return err
 		}
 		hfs := flag.NewFlagSet("intern history", flag.ContinueOnError)
-		limit := hfs.Int("limit", 30, "")
+		limit := hfs.Int("limit", 0, "")
 		before := hfs.Int64("before", 0, "")
+		since := hfs.Int64("since", 0, "")
 		if err := hfs.Parse(rest[2:]); err != nil {
 			return err
 		}
-		msgs, _, err := client.History(chID, *limit, *before)
+		msgs, _, err := client.History(chID, *limit, *before, *since)
 		if err != nil {
 			return err
 		}
@@ -342,22 +383,7 @@ func runCLI(args []string) error {
 }
 
 func printMessageLine(m IrvcMessage) {
-	var meta []string
-	if m.ReplyToID > 0 {
-		meta = append(meta, fmt.Sprintf("reply_to=%d", m.ReplyToID))
-	}
-	if m.ThreadRootID > 0 {
-		meta = append(meta, fmt.Sprintf("thread=%d", m.ThreadRootID))
-	}
-	if m.ThreadCount > 0 {
-		meta = append(meta, fmt.Sprintf("replies=%d", m.ThreadCount))
-	}
-	body := strings.ReplaceAll(m.Body, "\n", `\n`)
-	if len(meta) > 0 {
-		fmt.Printf("%d\t%s\t[%s]\t%s\n", m.ID, m.Username, strings.Join(meta, " "), body)
-		return
-	}
-	fmt.Printf("%d\t%s\t%s\n", m.ID, m.Username, body)
+	fmt.Println(formatMessageLine(m))
 }
 
 func parseID(raw, name string) (int64, error) {
