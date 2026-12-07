@@ -68,5 +68,6 @@ Use standard Unicode emojis (for example `👍`, `👎`, `❤️`, `😂`) with 
 ## Rules
 
 - Keep replies in `irvc` short, plain, and specific.
+- For status updates in chat, group by theme instead of listing every worker or file, report deltas only, and leave out commit hashes, file paths, and internal symbols unless the user asks to drill in.
 - Never print or ask for `INTERN_IRVC_TOKEN`. The daemon holds it.
 - If the daemon disconnects, check `intern status` and restart `intern watch` once connected.
