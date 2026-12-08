@@ -108,6 +108,7 @@ func TestBlockedGitToolReason(t *testing.T) {
 }
 
 func TestPreToolHookEnforceGitTools(t *testing.T) {
+	t.Setenv("INTERN_ACP", "")
 	opts := preToolHookOpts{
 		Allow:           []string{"*"},
 		EnforceGitTools: true,

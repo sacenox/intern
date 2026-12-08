@@ -152,7 +152,10 @@ func runLogin(cfg Config, fromStdin bool, noVerify bool) error {
 	}
 	var user IrvcUser
 	verified := false
-	if !noVerify && strings.TrimSpace(cfg.IrvcURL) != "" {
+	if !noVerify {
+		if strings.TrimSpace(cfg.IrvcURL) == "" {
+			return errors.New("irvc_url is required to verify token: set INTERN_IRVC_URL, --irvc-url, config.json, or pass --no-verify")
+		}
 		u, err := newIrvcClient(cfg.IrvcURL, token).Me()
 		if err != nil {
 			return fmt.Errorf("verify token against %s: %w", cfg.IrvcURL, err)

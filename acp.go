@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -95,6 +96,7 @@ type acpToolUpdate struct {
 	SessionUpdate string          `json:"sessionUpdate"`
 	ToolCallID    string          `json:"toolCallId"`
 	Name          string          `json:"name"`
+	Kind          string          `json:"kind"`
 	Title         string          `json:"title"`
 	Status        string          `json:"status"`
 	Args          map[string]any  `json:"args"`
@@ -395,15 +397,27 @@ func resolveSelfExecutable() string {
 }
 
 type acpRunner struct {
-	cfg        Config
-	client     *DaemonClient
-	opts       acpOptions
-	logger     *log.Logger
-	exePath    string
-	conn       *acpConn
-	sessionID  string
-	primed     bool
-	toolStarts sync.Map
+	cfg             Config
+	client          *DaemonClient
+	opts            acpOptions
+	logger          *log.Logger
+	exePath         string
+	runCtx          context.Context
+	conn            *acpConn
+	sessionID       string
+	primed          bool
+	toolStarts      sync.Map
+	currentEventSeq atomic.Int64
+	traceCh         chan TraceEntry
+	traceDone       chan struct{}
+}
+
+type batchEventRef struct {
+	Seq          int64
+	ChannelID    int64
+	MessageID    int64
+	ThreadRootID int64
+	Scope        string
 }
 
 func (r *acpRunner) sessionFilePath() string {
@@ -569,10 +583,23 @@ func (r *acpRunner) ensureSession(ctx context.Context) error {
 }
 
 func (r *acpRunner) run(ctx context.Context) error {
+	r.runCtx = ctx
+	r.traceCh = make(chan TraceEntry, 128)
+	r.traceDone = make(chan struct{})
+	go func() {
+		defer close(r.traceDone)
+		for entry := range r.traceCh {
+			if r.client != nil {
+				_ = r.client.RecordTrace(entry)
+			}
+		}
+	}()
 	defer func() {
 		if r.conn != nil {
 			r.conn.close()
 		}
+		close(r.traceCh)
+		<-r.traceDone
 	}()
 	if err := r.ensureSession(ctx); err != nil {
 		return err
@@ -584,7 +611,7 @@ func (r *acpRunner) run(ctx context.Context) error {
 			return nil
 		}
 		var buf bytes.Buffer
-		err := r.client.WatchContext(ctx, true, r.opts.Channel, r.opts.NoContext, &buf)
+		err := r.client.WatchContextOpts(ctx, true, r.opts.Channel, r.opts.NoContext, true, &buf)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -605,9 +632,123 @@ func (r *acpRunner) run(ctx context.Context) error {
 		if batch == "" {
 			continue
 		}
-		if err := r.handleEventBatch(ctx, batch); err != nil {
-			r.logger.Printf("intern acp turn error: %v", err)
+		refs := parseBatchEvents(batch)
+		seqs := make([]int64, 0, len(refs))
+		for _, ref := range refs {
+			seqs = append(seqs, ref.Seq)
 		}
+		if len(refs) > 0 {
+			r.currentEventSeq.Store(refs[len(refs)-1].Seq)
+		}
+
+		var turnErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			turnErr = r.handleEventBatch(ctx, batch)
+			if turnErr == nil || ctx.Err() != nil {
+				break
+			}
+			r.logger.Printf("intern acp turn error (attempt %d/2): %v", attempt+1, turnErr)
+			if attempt == 0 {
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(time.Second):
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		if turnErr != nil {
+			r.recordTraceAsync(TraceEntry{
+				EventSeq: r.currentEventSeq.Load(),
+				Source:   "acp",
+				Category: "error",
+				Kind:     "acp",
+				Tool:     "session/prompt",
+				Summary:  "acp turn failed: " + compactSingleLine(turnErr.Error(), 64),
+				Status:   "error",
+				Output:   turnErr.Error(),
+			})
+			if len(refs) > 0 && refs[len(refs)-1].ChannelID > 0 {
+				last := refs[len(refs)-1]
+				errMsg := "Failed to process this message (check intern logs)."
+				if last.Scope == "private" {
+					errMsg = "Failed to process this message in ACP: " + compactSingleLine(turnErr.Error(), 160)
+				}
+				_, _ = r.client.Reply(
+					last.ChannelID,
+					errMsg,
+					last.MessageID,
+					last.ThreadRootID,
+				)
+			}
+		}
+		if len(seqs) > 0 {
+			if err := r.client.Ack(seqs); err != nil {
+				r.logger.Printf("intern acp ack error: %v", err)
+			}
+		}
+	}
+}
+
+func parseBatchEvents(batch string) []batchEventRef {
+	var refs []batchEventRef
+	for _, line := range strings.Split(batch, "\n") {
+		if !strings.HasPrefix(line, "EVENT ") {
+			continue
+		}
+		var ref batchEventRef
+		for _, tok := range strings.Fields(line) {
+			switch {
+			case strings.HasPrefix(tok, "#") && ref.Seq == 0:
+				if n, err := strconv.ParseInt(strings.TrimPrefix(tok, "#"), 10, 64); err == nil && n > 0 {
+					ref.Seq = n
+				}
+			case strings.HasPrefix(tok, "channel="):
+				raw := strings.TrimPrefix(tok, "channel=")
+				if idx := strings.IndexByte(raw, '('); idx > 0 {
+					raw = raw[:idx]
+				}
+				if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+					ref.ChannelID = n
+				}
+			case strings.HasPrefix(tok, "msg="):
+				if n, err := strconv.ParseInt(strings.TrimPrefix(tok, "msg="), 10, 64); err == nil && n > 0 {
+					ref.MessageID = n
+				}
+			case strings.HasPrefix(tok, "thread="):
+				if n, err := strconv.ParseInt(strings.TrimPrefix(tok, "thread="), 10, 64); err == nil && n > 0 {
+					ref.ThreadRootID = n
+				}
+			case strings.HasPrefix(tok, "scope="):
+				ref.Scope = strings.TrimPrefix(tok, "scope=")
+			}
+		}
+		if ref.Seq > 0 {
+			refs = append(refs, ref)
+		}
+	}
+	return refs
+}
+
+func (r *acpRunner) requestContext() context.Context {
+	if r.runCtx != nil {
+		return r.runCtx
+	}
+	return context.Background()
+}
+
+func (r *acpRunner) recordTraceAsync(entry TraceEntry) {
+	if r.traceCh != nil {
+		select {
+		case r.traceCh <- entry:
+			return
+		default:
+		}
+	}
+	if r.client != nil {
+		_ = r.client.RecordTrace(entry)
 	}
 }
 
@@ -673,7 +814,7 @@ func (r *acpRunner) handleRequest(msg acpMessage) {
 
 	if r.cfg.EnforceGitTools && cmd != "" {
 		if denyReason := blockedGitToolReason(cmd); denyReason != "" {
-			_ = r.client.RecordTrace(TraceEntry{
+			r.recordTraceAsync(TraceEntry{
 				Source:   "acp",
 				Category: "error",
 				Kind:     "approval",
@@ -689,7 +830,13 @@ func (r *acpRunner) handleRequest(msg acpMessage) {
 		}
 	}
 
-	res, err := r.client.Approve(ApprovalRequest{
+	if cmd != "" && commandAutoAllowed(cmd, r.cfg.ApprovalAllow, r.cfg.ApprovalAsk) && allowID != "" {
+		r.logger.Printf("intern acp auto-allowed %s by approval_allow", tool)
+		_ = r.replyACPOption(msg.ID, allowID)
+		return
+	}
+
+	res, err := r.client.ApproveContext(r.requestContext(), ApprovalRequest{
 		Command:    cmd,
 		Tool:       tool,
 		Reason:     reason,
@@ -838,6 +985,7 @@ func (r *acpRunner) handleNotify(msg acpMessage) {
 			tc := acpToolCall{
 				ToolCallID: upd.ToolCallID,
 				Name:       upd.Name,
+				Kind:       upd.Kind,
 				Title:      upd.Title,
 				Args:       upd.Args,
 				RawInput:   upd.RawInput,
@@ -868,6 +1016,7 @@ func (r *acpRunner) handleNotify(msg acpMessage) {
 		tc := acpToolCall{
 			ToolCallID: upd.ToolCallID,
 			Name:       upd.Name,
+			Kind:       upd.Kind,
 			Title:      upd.Title,
 			Args:       upd.Args,
 			RawInput:   upd.RawInput,
@@ -884,22 +1033,32 @@ func (r *acpRunner) handleNotify(msg acpMessage) {
 				cwd = prev.cwd
 			}
 		}
-		traceStatus := "ok"
-		category := "tool"
-		if status == "failed" {
-			traceStatus = "error"
-			category = "error"
+		if isInternMCPTool(tool) {
+			return
 		}
-		outText, _, _ := parseHookResponse(upd.RawOutput)
-		_ = r.client.RecordTrace(TraceEntry{
+		outText, exitCode, respErr := parseHookResponse(upd.RawOutput)
+		traceStatus := "ok"
+		if status == "failed" || respErr != "" || (exitCode != nil && *exitCode != 0) {
+			traceStatus = "error"
+		}
+		if exitCode == nil && respErr != "" {
+			exitCode = parseExitCodeFromError(respErr)
+		}
+		if respErr != "" {
+			if outText == "" {
+				outText = respErr
+			} else if !strings.Contains(outText, respErr) {
+				outText = respErr + "\n" + outText
+			}
+		}
+		r.recordTraceAsync(TraceEntry{
+			EventSeq:   r.currentEventSeq.Load(),
 			Source:     "acp",
-			Category:   category,
-			Kind:       "tool",
 			Tool:       tool,
-			Summary:    compactSingleLine(tool+": "+cmd, 88),
 			Command:    cmd,
 			Cwd:        cwd,
 			Status:     traceStatus,
+			ExitCode:   exitCode,
 			DurationMs: durMs,
 			Output:     outText,
 		})

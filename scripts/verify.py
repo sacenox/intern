@@ -562,10 +562,93 @@ def main():
             )
             after_restart = json.loads(subprocess.check_output([intern_bin, "catchup", "1", "--json"], env=cli_env, text=True))
             assert after_restart["sinceId"] == bulk_ids[-1] and after_restart["totalMessages"] == 0, after_restart
+
+            _, _, root_eq = json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "root equal to since"},
+                headers=human_hdrs,
+            )
+            subprocess.check_output([intern_bin, "catchup", "1"], env=cli_env, text=True)
+            json_req(
+                "POST",
+                f"{irvc_url}/api/channels/1/messages",
+                {"body": "@intern check root equal to since", "threadRootId": root_eq["id"]},
+                headers=human_hdrs,
+            )
+            json_req(
+                "POST",
+                f"{irvc_url}/api/channels/{dm_id}/messages",
+                {"body": "channel filter dm check"},
+                headers=human_hdrs,
+            )
+            wait_for(
+                lambda: json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)).get("unreadEvents", 0) >= 2,
+                desc="channel filter events queued",
+            )
+            dm_filtered = subprocess.check_output([intern_bin, "watch", "--channel", "alice", "--once"], env=cli_env, text=True)
+            assert "channel filter dm check" in dm_filtered, dm_filtered
+            st_mid = json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True))
+            assert st_mid["unreadEvents"] == 1, st_mid
+            gen_filtered = subprocess.check_output([intern_bin, "watch", "--channel", "general", "--once"], env=cli_env, text=True)
+            assert "CONTEXT" in gen_filtered and "root equal to since" in gen_filtered, gen_filtered
+            st_done = json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True))
+            assert st_done["unreadEvents"] == 0, st_done
+            print("12. daemon restart, out-of-order channel watch ack, and root==since thread context passed")
+
             intern_proc.terminate()
             intern_proc.communicate(timeout=5)
             intern_proc = None
-            print("12. daemon restart preserved per-channel cursors; stdout and stderr logs clean")
+
+            login_out = subprocess.check_output([intern_bin, "login", "--stdin"], env=cli_env, input=bot_token + "\n", text=True)
+            assert "logged in as @intern" in login_out, login_out
+            tok_file = os.path.join(xdg_cfg, "intern", "token")
+            assert (os.stat(tok_file).st_mode & 0o777) == 0o600, oct(os.stat(tok_file).st_mode)
+
+            acp_script = os.path.join(td, "acp_stub.py")
+            with open(acp_script, "w") as f:
+                f.write(
+                    "import json, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    line = line.strip()\n"
+                    "    if not line: continue\n"
+                    "    m = json.loads(line)\n"
+                    "    mid, meth = m.get('id'), m.get('method')\n"
+                    "    if meth == 'initialize': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':1}}), flush=True)\n"
+                    "    elif meth == 'session/new': print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'sessionId':'v-sess'}}), flush=True)\n"
+                    "    elif meth in ('session/set_mode','session/set_model'): print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{}}), flush=True)\n"
+                    "    elif meth == 'session/prompt':\n"
+                    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'v-sess','update':{'sessionUpdate':'tool_call','toolCallId':'t1','name':'run_command','args':{'CommandLine':'git push origin main'}}}}), flush=True)\n"
+                    "        print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'v-sess','update':{'sessionUpdate':'tool_call_update','toolCallId':'t1','status':'completed','rawOutput':{'output':'ok'}}}}), flush=True)\n"
+                    "        print(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'stopReason':'end_turn'}}), flush=True)\n"
+                )
+            intern_proc = subprocess.Popen(
+                [intern_bin, "acp", "--cmd", f"python3 {acp_script}", "--timeout", "5"],
+                env=cli_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            wait_for(
+                lambda: json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)).get("connected"),
+                desc="intern acp in-process daemon connected",
+            )
+            json_req("POST", f"{irvc_url}/api/channels/{dm_id}/messages", {"body": "acp verify turn"}, headers=human_hdrs)
+            wait_for(
+                lambda: any(
+                    tr.get("source") == "acp" and tr.get("category") == "effect" and tr.get("kind") == "git"
+                    for tr in unix_json_get(sock_path, "/traces")["traces"]
+                ),
+                desc="acp classified git effect trace",
+            )
+            wait_for(
+                lambda: json.loads(subprocess.check_output([intern_bin, "status"], env=cli_env, text=True)).get("unreadEvents") == 0,
+                desc="acp event acked",
+            )
+            intern_proc.terminate()
+            intern_proc.communicate(timeout=5)
+            intern_proc = None
+            print("13. token file login (0600) and intern acp in-process daemon, trace classification, and ack passed")
 
             size_mb = os.path.getsize(intern_bin) / (1024 * 1024)
             total_s = time.monotonic() - t0

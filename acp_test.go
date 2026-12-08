@@ -122,10 +122,18 @@ func TestHooksNoOpUnderInternACP(t *testing.T) {
 	t.Setenv("INTERN_ACP", "1")
 	var out bytes.Buffer
 	if err := runPreToolHook(nil, preToolHookOpts{EnforceGitTools: true}, strings.NewReader(`{"toolCall":{"name":"run_command","args":{"CommandLine":"git commit -m x"}}}`), &out); err != nil {
-		t.Fatalf("runPreToolHook: %v", err)
+		t.Fatalf("runPreToolHook enforce: %v", err)
+	}
+	var got preToolHookOutput
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil || got.Decision != "deny" || !strings.Contains(got.Reason, "intern commit") {
+		t.Fatalf("pre-tool enforce under ACP = %+v (%v), want deny", got, err)
+	}
+	out.Reset()
+	if err := runPreToolHook(nil, preToolHookOpts{EnforceGitTools: true}, strings.NewReader(`{"toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main","BypassSandbox":true}}}`), &out); err != nil {
+		t.Fatalf("runPreToolHook bypass: %v", err)
 	}
 	if strings.TrimSpace(out.String()) != "{}" {
-		t.Fatalf("pre-tool output = %q, want {}", out.String())
+		t.Fatalf("pre-tool non-blocked output = %q, want {}", out.String())
 	}
 	out.Reset()
 	if err := runPostToolHook(nil, strings.NewReader(`{"toolCall":{"name":"read_file"}}`), &out); err != nil {
@@ -140,5 +148,24 @@ func TestHooksNoOpUnderInternACP(t *testing.T) {
 	}
 	if strings.TrimSpace(out.String()) != "{}" {
 		t.Fatalf("stop output = %q, want {}", out.String())
+	}
+}
+
+func TestParseBatchEvents(t *testing.T) {
+	batch := strings.Join([]string{
+		`EVENT dm #12 channel=55("sean") scope=private msg=2430 by="sean" "hello"`,
+		`EVENT mention #13 channel=54("dev") scope=shared msg=2431 reply_to=2400 thread=2390 by="bob" "@intern check"`,
+		`CONTEXT channel=54("dev") since=2389 latest=2431 messages=2`,
+		`END CONTEXT`,
+	}, "\n")
+	refs := parseBatchEvents(batch)
+	if len(refs) != 2 {
+		t.Fatalf("got %d refs, want 2: %+v", len(refs), refs)
+	}
+	if refs[0].Seq != 12 || refs[0].ChannelID != 55 || refs[0].MessageID != 2430 || refs[0].ThreadRootID != 0 || refs[0].Scope != "private" {
+		t.Fatalf("unexpected ref[0]: %+v", refs[0])
+	}
+	if refs[1].Seq != 13 || refs[1].ChannelID != 54 || refs[1].MessageID != 2431 || refs[1].ThreadRootID != 2390 || refs[1].Scope != "shared" {
+		t.Fatalf("unexpected ref[1]: %+v", refs[1])
 	}
 }

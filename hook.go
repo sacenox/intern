@@ -45,15 +45,22 @@ type preToolHookOpts struct {
 }
 
 func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, out io.Writer) error {
-	if os.Getenv("INTERN_ACP") == "1" {
+	inACP := os.Getenv("INTERN_ACP") == "1"
+	if inACP && !opts.EnforceGitTools {
 		return encodeHookJSON(out, map[string]any{})
 	}
 	raw, err := io.ReadAll(io.LimitReader(in, 1024*1024))
 	if err != nil {
+		if inACP {
+			return encodeHookJSON(out, map[string]any{})
+		}
 		return encodeHookJSON(out, preToolHookOutput{Decision: "ask"})
 	}
 	var input preToolHookInput
 	if err := json.Unmarshal(raw, &input); err != nil {
+		if inACP {
+			return encodeHookJSON(out, map[string]any{})
+		}
 		return encodeHookJSON(out, preToolHookOutput{Decision: "ask"})
 	}
 
@@ -83,6 +90,9 @@ func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, ou
 				Reason:   reason,
 			})
 		}
+	}
+	if inACP {
+		return encodeHookJSON(out, map[string]any{})
 	}
 
 	bypass, _ := args["BypassSandbox"].(bool)

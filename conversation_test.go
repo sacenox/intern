@@ -238,20 +238,30 @@ func TestShouldEmitWatchContext(t *testing.T) {
 	onlySelf := CatchupResult{
 		SinceID:       4,
 		LatestID:      5,
-		Messages:      []IrvcMessage{{ID: 5, Body: "short ping"}},
+		Messages:      []IrvcMessage{{ID: 5, Username: "alice", Body: "short ping"}},
 		TotalMessages: 1,
 	}
-	if shouldEmitWatchContext(shortEv, onlySelf) {
+	if shouldEmitWatchContext(shortEv, onlySelf, "intern") {
 		t.Fatalf("expected no context block for single short event")
+	}
+
+	onlyBotAndSelf := CatchupResult{
+		SinceID:       3,
+		LatestID:      5,
+		Messages:      []IrvcMessage{{ID: 4, Username: "intern", Body: "previous reply"}, {ID: 5, Username: "alice", Body: "short ping"}},
+		TotalMessages: 2,
+	}
+	if shouldEmitWatchContext(shortEv, onlyBotAndSelf, "intern") {
+		t.Fatalf("expected no context block when only bot reply precedes event")
 	}
 
 	withMissed := CatchupResult{
 		SinceID:       2,
 		LatestID:      5,
-		Messages:      []IrvcMessage{{ID: 3, Body: "earlier"}, {ID: 5, Body: "short ping"}},
+		Messages:      []IrvcMessage{{ID: 3, Username: "bob", Body: "earlier"}, {ID: 5, Username: "alice", Body: "short ping"}},
 		TotalMessages: 2,
 	}
-	if !shouldEmitWatchContext(shortEv, withMissed) {
+	if !shouldEmitWatchContext(shortEv, withMissed, "intern") {
 		t.Fatalf("expected context block when missed messages exist")
 	}
 
@@ -260,10 +270,10 @@ func TestShouldEmitWatchContext(t *testing.T) {
 	onlyLongSelf := CatchupResult{
 		SinceID:       5,
 		LatestID:      6,
-		Messages:      []IrvcMessage{{ID: 6, Body: longBody}},
+		Messages:      []IrvcMessage{{ID: 6, Username: "alice", Body: longBody}},
 		TotalMessages: 1,
 	}
-	if !shouldEmitWatchContext(longEv, onlyLongSelf) {
+	if !shouldEmitWatchContext(longEv, onlyLongSelf, "intern") {
 		t.Fatalf("expected context block when event body is truncated")
 	}
 
@@ -273,13 +283,29 @@ func TestShouldEmitWatchContext(t *testing.T) {
 		LatestID: 20,
 		Threads: []CatchupThread{
 			{
-				Root:    IrvcMessage{ID: 5, Body: "original task"},
-				Replies: []IrvcMessage{{ID: 20, ThreadRootID: 5, Body: "@intern merge"}},
+				Root:    IrvcMessage{ID: 5, Username: "alice", Body: "original task"},
+				Replies: []IrvcMessage{{ID: 20, Username: "alice", ThreadRootID: 5, Body: "@intern merge"}},
 			},
 		},
 		TotalMessages: 1,
 	}
-	if !shouldEmitWatchContext(olderThreadEv, olderThreadRes) {
+	if !shouldEmitWatchContext(olderThreadEv, olderThreadRes, "intern") {
 		t.Fatalf("expected context block for mention inside older thread")
+	}
+
+	sameSinceThreadEv := QueueEvent{MessageID: 16, ThreadRootID: 15, Body: "@intern fix"}
+	sameSinceThreadRes := CatchupResult{
+		SinceID:  15,
+		LatestID: 16,
+		Threads: []CatchupThread{
+			{
+				Root:    IrvcMessage{ID: 15, Username: "alice", Body: "root at since"},
+				Replies: []IrvcMessage{{ID: 16, Username: "alice", ThreadRootID: 15, Body: "@intern fix"}},
+			},
+		},
+		TotalMessages: 1,
+	}
+	if !shouldEmitWatchContext(sameSinceThreadEv, sameSinceThreadRes, "intern") {
+		t.Fatalf("expected context block when thread root equals sinceID")
 	}
 }

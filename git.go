@@ -227,7 +227,13 @@ func runPRCommand(client *DaemonClient, args []string) error {
 	}
 
 	if bodyFile != "" {
-		raw, err := os.ReadFile(bodyFile)
+		var raw []byte
+		var err error
+		if bodyFile == "-" {
+			raw, err = io.ReadAll(os.Stdin)
+		} else {
+			raw, err = os.ReadFile(bodyFile)
+		}
 		if err != nil {
 			return fmt.Errorf("read body file %s: %w", bodyFile, err)
 		}

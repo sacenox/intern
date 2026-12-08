@@ -18,7 +18,7 @@ Usage:
 Commands:
   login [--stdin] [--no-verify]                         verify and save irvc bot token to a 0600 file
   logout                                                remove the saved irvc bot token file
-  acp [--channel <id|name>] [--cwd DIR] [--model ID] [--mode MODE] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox]
+  acp [--channel <id|name>] [--cwd DIR] [--model ID] [--mode MODE] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox] [--no-context] [--timeout SEC]
                                                         run daemon in-process (if not running), drive agy over ACP, and route approvals to irvc
   daemon                                                connect to irvc and serve local Unix socket only
   watch [--once] [--channel <id|name>] [--no-context]   stream incoming chat events and unread channel context
@@ -39,7 +39,7 @@ Commands:
   typing <channel_id>                                   send a typing indicator
   approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] [--tool NAME] <command...>
                                                         request approval in chat (exit 0=ok, 2=deny, 3=timeout)
-  commit [--repo DIR] [--co-author "Name <email>"] [git commit args...]
+  commit [--repo DIR] [--co-author "Name <email>"] [--no-co-author] [git commit args...]
                                                         run git commit with deterministic Co-Authored-By trailer
   pr [--repo-dir DIR] [--body TEXT | --body-file PATH] [gh pr create args...]
                                                         run gh pr create with deterministic chat context footer
@@ -364,7 +364,7 @@ func runCLI(args []string) error {
 		}
 		cmd := strings.Join(afs.Args(), " ")
 		if strings.TrimSpace(cmd) == "" {
-			return errors.New("usage: intern approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] <command...>")
+			return errors.New("usage: intern approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] [--tool NAME] <command...>")
 		}
 		res, err := client.Approve(ApprovalRequest{
 			Command:    cmd,

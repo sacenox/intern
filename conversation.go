@@ -398,7 +398,7 @@ func catchUpChannelWith(src threadFetcher, store *ChannelStore, cfg Config, chan
 			}
 			filtered = append(filtered, r)
 		}
-		includeOlderRoot := rootID == opts.TriggerThreadRootID && sinceID > 0 && root.ID < sinceID
+		includeOlderRoot := rootID == opts.TriggerThreadRootID && sinceID > 0 && root.ID <= sinceID
 		if len(filtered) > 0 || includeOlderRoot {
 			threads = append(threads, CatchupThread{
 				Root:    root,
@@ -452,21 +452,24 @@ func watchBodyTruncated(body string) bool {
 	return len([]rune(collapsed)) > watchBodyPreviewLimit
 }
 
-func shouldEmitWatchContext(ev QueueEvent, res CatchupResult) bool {
+func shouldEmitWatchContext(ev QueueEvent, res CatchupResult, botUser string) bool {
 	if watchBodyTruncated(ev.Body) && res.TotalMessages > 0 {
 		return true
 	}
+	isBot := func(username string) bool {
+		return botUser != "" && strings.EqualFold(username, botUser)
+	}
 	for _, m := range res.Messages {
-		if m.ID != ev.MessageID {
+		if m.ID != ev.MessageID && !isBot(m.Username) {
 			return true
 		}
 	}
 	for _, th := range res.Threads {
-		if ev.ThreadRootID > 0 && th.Root.ID == ev.ThreadRootID && res.SinceID > 0 && th.Root.ID < res.SinceID {
+		if ev.ThreadRootID > 0 && th.Root.ID == ev.ThreadRootID && res.SinceID > 0 && th.Root.ID <= res.SinceID {
 			return true
 		}
 		for _, r := range th.Replies {
-			if r.ID != ev.MessageID {
+			if r.ID != ev.MessageID && !isBot(r.Username) {
 				return true
 			}
 		}

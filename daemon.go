@@ -138,6 +138,7 @@ func startDaemon(cfg Config) (*runningDaemon, error) {
 	mux.HandleFunc("POST /read", d.handleRead)
 	mux.HandleFunc("POST /typing", d.handleTyping)
 	mux.HandleFunc("POST /approve", d.handleApprove)
+	mux.HandleFunc("POST /ack", d.handleAck)
 	mux.HandleFunc("POST /traces", d.handlePostTrace)
 	mux.HandleFunc("GET /traces", d.handleGetTraces)
 	mux.HandleFunc("GET /traces/stream", d.handleTracesStream)
@@ -722,6 +723,28 @@ func (d *Daemon) channelLabel(channelID int64) string {
 	return "#" + ch.Name
 }
 
+func (d *Daemon) botUsername() string {
+	d.mu.RLock()
+	name := d.self.Username
+	d.mu.RUnlock()
+	return name
+}
+
+func (d *Daemon) handleAck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Seqs []int64 `json:"seqs"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Seqs) == 0 {
+		writeErr(w, http.StatusBadRequest, errors.New("seqs is required"))
+		return
+	}
+	if err := d.queue.Ack(req.Seqs...); err != nil {
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
 func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -729,6 +752,7 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	once := r.URL.Query().Get("once") == "1"
+	noAck := r.URL.Query().Get("ack") == "0" || r.URL.Query().Get("ack") == "false"
 	channelFilter := strings.TrimSpace(r.URL.Query().Get("channel"))
 	includeContext := d.cfg.watchContextEnabled()
 	switch strings.TrimSpace(r.URL.Query().Get("context")) {
@@ -767,7 +791,7 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 				if d.channelState != nil && ev.MessageID > res.LatestID {
 					_ = d.channelState.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
 				}
-				if shouldEmitWatchContext(ev, res) {
+				if shouldEmitWatchContext(ev, res, d.botUsername()) {
 					if block := formatContextBlock(res); block != "" {
 						if _, err := io.WriteString(w, block); err != nil {
 							return err
@@ -781,7 +805,10 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		lastSeq = ev.Seq
 		d.recordActiveEvent(ev)
-		return d.queue.Advance(ev.Seq)
+		if noAck {
+			return nil
+		}
+		return d.queue.Ack(ev.Seq)
 	}
 
 	if len(backlog) > 0 {

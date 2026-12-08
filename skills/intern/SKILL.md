@@ -38,7 +38,7 @@ END CONTEXT
 
 ## Approvals
 
-- `intern acp` automatically routes outside-sandbox commands (`BypassSandbox: true`) and other gated tool calls to `irvc` as an approval card (`👍` or `👎`, or `y` or `n`).
+- `intern acp` routes gated tool permission requests (such as host or network `BypassSandbox: true` calls that `agy` does not auto-allow) to `irvc` as an approval card (`👍` or `👎`, or `y` or `n`).
 - Do not ask the user to run a gated command manually when you can call the tool with a clear `toolSummary` and let `intern acp` prompt in chat.
 - `intern`'s own chat MCP tools run without prompting in chat.
 
