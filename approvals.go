@@ -181,7 +181,11 @@ func formatApprovalPrompt(req ApprovalRequest) string {
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		fmt.Fprintf(&b, "\n%s", reason)
 	}
-	fmt.Fprintf(&b, "\n```sh\n%s\n```\nReact `👍` to approve or `👎` to deny (or reply `y` or `n`).", strings.TrimSpace(req.Command))
+	fence := "sh"
+	if tool != "run_command" {
+		fence = ""
+	}
+	fmt.Fprintf(&b, "\n```%s\n%s\n```\nReact `👍` to approve or `👎` to deny (or reply `y` or `n`).", fence, strings.TrimSpace(req.Command))
 	return b.String()
 }
 

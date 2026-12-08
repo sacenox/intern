@@ -263,6 +263,10 @@ func (c *DaemonClient) StreamTraces(ctx context.Context) (*http.Response, error)
 }
 
 func (c *DaemonClient) Watch(once bool, channel string, noContext bool, out io.Writer) error {
+	return c.WatchContext(context.Background(), once, channel, noContext, out)
+}
+
+func (c *DaemonClient) WatchContext(ctx context.Context, once bool, channel string, noContext bool, out io.Writer) error {
 	q := url.Values{}
 	if once {
 		q.Set("once", "1")
@@ -277,7 +281,11 @@ func (c *DaemonClient) Watch(once bool, channel string, noContext bool, out io.W
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	resp, err := c.streamHTTP.Get("http://intern" + path)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://intern"+path, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.streamHTTP.Do(req)
 	if err != nil {
 		return fmt.Errorf("intern daemon at %s is not running: %w", c.socketPath, err)
 	}

@@ -36,6 +36,8 @@ type Config struct {
 	WatchContext                *bool                   `json:"watch_context,omitempty"`
 	ContextInitialLimit         int                     `json:"context_initial_limit,omitempty"`
 	ContextMaxMessages          int                     `json:"context_max_messages,omitempty"`
+	ACPCommand                  []string                `json:"acp_command,omitempty"`
+	ACPModel                    string                  `json:"acp_model,omitempty"`
 	Token                       string                  `json:"-"`
 }
 
@@ -144,6 +146,12 @@ func loadConfig(path string, overrides Config) (Config, error) {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ContextMaxMessages = n
 		}
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_COMMAND")); v != "" {
+		cfg.ACPCommand = strings.Fields(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODEL")); v != "" {
+		cfg.ACPModel = v
 	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
 

@@ -9,6 +9,8 @@ description: Act as the user's generalist coding intern over irvc chat. Use when
 
 ## Watch for chat messages
 
+If this session is driven by `intern acp`, skip this section and never run `intern watch`. `intern acp` delivers incoming `EVENT` and `CONTEXT` batches directly as turns and routes permission prompts to `irvc`.
+
 1. Check daemon health first with `intern_status` (or `intern status`). Note `reposDir` and `watchers`.
 2. Start watching in the background:
 	- For plain background shells that wake you when a command exits:

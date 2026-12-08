@@ -17,6 +17,8 @@ Usage:
 
 Commands:
   daemon                                                connect to irvc and serve local Unix socket
+  acp [--channel <id|name>] [--cwd DIR] [--model ID] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox]
+                                                        drive agy over ACP and route approvals to irvc
   watch [--once] [--channel <id|name>] [--no-context]   stream incoming chat events and unread channel context
   mcp                                                   run the stdio MCP server
   status                                                print daemon status as JSON
@@ -108,6 +110,37 @@ func runCLI(args []string) error {
 	switch rest[0] {
 	case "daemon":
 		return runDaemon(cfg)
+	case "acp":
+		afs := flag.NewFlagSet("intern acp", flag.ContinueOnError)
+		opts := acpOptions{
+			ConfigPath: configPath,
+			Model:      cfg.ACPModel,
+			TimeoutSec: cfg.ApprovalTimeoutSec,
+		}
+		var cmdStr string
+		var noSandbox bool
+		afs.StringVar(&opts.Channel, "channel", "", "")
+		afs.StringVar(&opts.Cwd, "cwd", "", "")
+		afs.StringVar(&opts.Model, "model", cfg.ACPModel, "")
+		afs.StringVar(&cmdStr, "cmd", "", "")
+		afs.StringVar(&opts.SessionID, "session", "", "")
+		afs.BoolVar(&opts.NewSession, "new-session", false, "")
+		afs.BoolVar(&noSandbox, "no-sandbox", false, "")
+		afs.BoolVar(&opts.NoContext, "no-context", false, "")
+		afs.IntVar(&opts.TimeoutSec, "timeout", cfg.ApprovalTimeoutSec, "")
+		if err := afs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		if strings.TrimSpace(cmdStr) != "" {
+			opts.Command = strings.Fields(cmdStr)
+		} else if len(cfg.ACPCommand) > 0 {
+			opts.Command = append([]string(nil), cfg.ACPCommand...)
+		} else if noSandbox {
+			opts.Command = []string{"agy", "acp"}
+		} else {
+			opts.Command = []string{"agy", "acp", "--sandbox"}
+		}
+		return runACP(cfg, client, opts)
 	case "watch":
 		wfs := flag.NewFlagSet("intern watch", flag.ContinueOnError)
 		once := wfs.Bool("once", false, "")
