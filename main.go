@@ -32,7 +32,7 @@ Commands:
                                                         print recent messages in a channel or DM
   thread <message_id>                                   print a thread root and its replies
   reply <channel_id> [--reply-to ID] [--thread ID] ...  send a message and mark the channel read
-  react <message_id> <+1|-1|heart|laugh>                toggle a reaction on a message
+  react <message_id> <emoji>                            toggle a reaction on a message (Unicode emoji or :name:)
   upload <channel_id> [--reply-to ID] [--thread ID] <file> [caption...]
                                                         upload media and post it in a channel or DM
   read <channel_id>                                     mark a channel or DM as read

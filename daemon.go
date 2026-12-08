@@ -963,7 +963,7 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 		Reaction  string `json:"reaction"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MessageID <= 0 || strings.TrimSpace(req.Reaction) == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("messageId and reaction (+1, -1, heart, laugh) are required"))
+		writeErr(w, http.StatusBadRequest, errors.New("messageId and reaction (Unicode emoji or :name:) are required"))
 		return
 	}
 	start := time.Now()

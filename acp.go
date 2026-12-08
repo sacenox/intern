@@ -633,8 +633,9 @@ func buildACPPrompt(batch string, includePreamble bool) string {
 	}
 	return strings.Join([]string{
 		"You are acting as intern over irvc in an ACP session driven by `intern acp`.",
-		"Follow the `intern` skill for replying, threading, uploading evidence, `intern commit`, and `intern pr`.",
+		"Follow the `intern` skill for replying, threading, uploading evidence, approvals, `intern commit`, and `intern pr`.",
 		"Do NOT run `intern watch`: `intern acp` delivers incoming chat events directly as turns.",
+		"Plain text output is not posted to irvc: always respond via `intern_reply`, `intern_upload`, or `intern_react`, then end your turn.",
 		"",
 		batch,
 	}, "\n")
