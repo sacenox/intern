@@ -137,6 +137,7 @@ func startACPConn(
 	}
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	cmd.Dir = cwd
+	cmd.Env = envWithout(os.Environ(), "INTERN_IRVC_TOKEN")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("acp stdin pipe: %w", err)
@@ -230,6 +231,23 @@ func (c *acpConn) readLoop(r io.Reader) {
 
 func normalizeRPCID(raw json.RawMessage) string {
 	return string(bytes.TrimSpace(raw))
+}
+
+func envWithout(environ []string, keys ...string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		drop := false
+		for _, k := range keys {
+			if strings.HasPrefix(entry, k+"=") {
+				drop = true
+				break
+			}
+		}
+		if !drop {
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func (c *acpConn) writeJSON(v any) error {

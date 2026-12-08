@@ -109,3 +109,10 @@ func TestIsInternMCPTool(t *testing.T) {
 		}
 	}
 }
+
+func TestEnvWithoutStripsSecret(t *testing.T) {
+	got := envWithout([]string{"PATH=/usr/bin", "INTERN_IRVC_TOKEN=secret", "HOME=/home/u"}, "INTERN_IRVC_TOKEN")
+	if len(got) != 2 || got[0] != "PATH=/usr/bin" || got[1] != "HOME=/home/u" {
+		t.Fatalf("unexpected env: %v", got)
+	}
+}

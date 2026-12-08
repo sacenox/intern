@@ -39,14 +39,16 @@ make build
    }
    ```
 
-3. Start the daemon with the token in the environment:
+3. Start both `intern daemon` and `intern acp` together with the token in the environment (`make run` strips `INTERN_IRVC_TOKEN` before launching `intern acp`):
 
    ```sh
    export INTERN_IRVC_TOKEN="irvc_..."
-   ./intern daemon
+   make run
    ```
 
-4. Either run `./intern acp` to drive `agy acp --sandbox` directly with chat approvals for outside-sandbox commands, or register `./intern mcp` in your coding agent, install [skills/intern/SKILL.md](skills/intern/SKILL.md), open your coding agent in your repos folder, and tell it to use the `intern` skill.
+   Pass extra ACP flags with `make run ACP_ARGS="--new-session --cwd /home/you/repos"`.
+
+4. To run the two processes separately or use another agent with MCP, run `./intern daemon` in one terminal and either `./intern acp` or register `./intern mcp` with [skills/intern/SKILL.md](skills/intern/SKILL.md).
 
 ## Agent lifecycle hooks
 
