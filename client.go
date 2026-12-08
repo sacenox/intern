@@ -52,7 +52,7 @@ func (c *DaemonClient) withSource(src string) *DaemonClient {
 	return &cp
 }
 
-func (c *DaemonClient) doJSONContext(ctx context.Context, client *http.Client, method, path string, reqBody any, out any) error {
+func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqBody any, out any) error {
 	var body io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -61,7 +61,7 @@ func (c *DaemonClient) doJSONContext(ctx context.Context, client *http.Client, m
 		}
 		body = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, "http://intern"+path, body)
+	req, err := http.NewRequest(method, "http://intern"+path, body)
 	if err != nil {
 		return err
 	}
@@ -90,10 +90,6 @@ func (c *DaemonClient) doJSONContext(ctx context.Context, client *http.Client, m
 		return nil
 	}
 	return json.NewDecoder(resp.Body).Decode(out)
-}
-
-func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqBody any, out any) error {
-	return c.doJSONContext(context.Background(), client, method, path, reqBody, out)
 }
 
 func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
@@ -210,20 +206,9 @@ func (c *DaemonClient) Upload(channelID int64, path, caption string, replyToID, 
 }
 
 func (c *DaemonClient) Approve(req ApprovalRequest) (ApprovalResult, error) {
-	return c.ApproveContext(context.Background(), req)
-}
-
-func (c *DaemonClient) ApproveContext(ctx context.Context, req ApprovalRequest) (ApprovalResult, error) {
 	var res ApprovalResult
-	err := c.doJSONContext(ctx, c.streamHTTP, http.MethodPost, "/approve", req, &res)
+	err := c.doJSONWith(c.streamHTTP, http.MethodPost, "/approve", req, &res)
 	return res, err
-}
-
-func (c *DaemonClient) Ack(seqs []int64) error {
-	if len(seqs) == 0 {
-		return nil
-	}
-	return c.doJSON(http.MethodPost, "/ack", map[string]any{"seqs": seqs}, nil)
 }
 
 func (c *DaemonClient) MarkRead(channelID int64) error {
@@ -278,14 +263,6 @@ func (c *DaemonClient) StreamTraces(ctx context.Context) (*http.Response, error)
 }
 
 func (c *DaemonClient) Watch(once bool, channel string, noContext bool, out io.Writer) error {
-	return c.WatchContext(context.Background(), once, channel, noContext, out)
-}
-
-func (c *DaemonClient) WatchContext(ctx context.Context, once bool, channel string, noContext bool, out io.Writer) error {
-	return c.WatchContextOpts(ctx, once, channel, noContext, false, out)
-}
-
-func (c *DaemonClient) WatchContextOpts(ctx context.Context, once bool, channel string, noContext bool, noAck bool, out io.Writer) error {
 	q := url.Values{}
 	if once {
 		q.Set("once", "1")
@@ -296,18 +273,11 @@ func (c *DaemonClient) WatchContextOpts(ctx context.Context, once bool, channel 
 	if noContext {
 		q.Set("context", "0")
 	}
-	if noAck {
-		q.Set("ack", "0")
-	}
 	path := "/watch"
 	if encoded := q.Encode(); encoded != "" {
 		path += "?" + encoded
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://intern"+path, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.streamHTTP.Do(req)
+	resp, err := c.streamHTTP.Get("http://intern" + path)
 	if err != nil {
 		return fmt.Errorf("intern daemon at %s is not running: %w", c.socketPath, err)
 	}

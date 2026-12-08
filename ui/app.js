@@ -331,12 +331,9 @@
   }
 
   function renderStatus() {
-    var online = state.live && state.connected;
-    liveStatusEl.setAttribute('data-live', online ? 'true' : 'false');
-    if (online) {
+    liveStatusEl.setAttribute('data-live', state.live ? 'true' : 'false');
+    if (state.live) {
       liveLabelEl.textContent = state.botUser ? 'Live @' + state.botUser : 'Live';
-    } else if (state.live) {
-      liveLabelEl.textContent = 'Disconnected';
     } else {
       liveLabelEl.textContent = 'Offline';
     }
@@ -393,13 +390,9 @@
       return;
     }
     emptyStateEl.appendChild(el('h2', 'empty-title', 'No tasks recorded yet'));
-    var p = el('p', 'empty-body', 'Start ');
-    p.appendChild(el('span', 'empty-code', 'intern acp'));
-    p.appendChild(document.createTextNode(' (or '));
-    p.appendChild(el('span', 'empty-code', 'intern daemon'));
-    p.appendChild(document.createTextNode(' with '));
+    var p = el('p', 'empty-body', 'Start the daemon and wire ');
     p.appendChild(el('span', 'empty-code', 'intern hook post-tool'));
-    p.appendChild(document.createTextNode('). Incoming chat tasks and external effects will stream here automatically.'));
+    p.appendChild(document.createTextNode(' in .agents/hooks.json. Incoming chat tasks and external effects will stream here automatically.'));
     emptyStateEl.appendChild(p);
   }
 
@@ -591,9 +584,8 @@
   }
 
   function buildTraceRow(tr) {
-    var row = el('div', 'trace-row');
-    row.setAttribute('role', 'button');
-    row.tabIndex = 0;
+    var row = el('button', 'trace-row');
+    row.type = 'button';
     row.setAttribute('data-trace-seq', String(tr.seq));
     row.setAttribute('aria-selected', state.selectedTraceSeq === tr.seq ? 'true' : 'false');
 
@@ -641,13 +633,6 @@
 
     row.addEventListener('click', function () {
       openInspector(tr.seq, row);
-    });
-    row.addEventListener('keydown', function (ev) {
-      if (ev.target !== row) return;
-      if (ev.key === 'Enter' || ev.key === ' ') {
-        ev.preventDefault();
-        openInspector(tr.seq, row);
-      }
     });
     return row;
   }
@@ -906,8 +891,6 @@
       try {
         var st = JSON.parse(e.data);
         state.live = Boolean(st.live);
-        if (typeof st.connected === 'boolean') state.connected = st.connected;
-        if (typeof st.botUser === 'string') state.botUser = st.botUser;
         renderStatus();
       } catch (err) {}
     });
@@ -952,13 +935,6 @@
       handle.addEventListener('pointermove', onMove);
       handle.addEventListener('pointerup', onUp);
       handle.addEventListener('pointercancel', onUp);
-    });
-    handle.addEventListener('keydown', function (e) {
-      if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
-      e.preventDefault();
-      var step = e.shiftKey ? 48 : 16;
-      onDrag(getStart(), e.key === 'ArrowRight' ? step : -step);
-      savePrefs();
     });
   }
 

@@ -106,12 +106,12 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "intern_react",
-		Description: "Toggle a reaction on an irvc message using a standard Unicode emoji (such as 👍, 👎, ❤️, 😂) or custom :name: emoji.",
+		Description: "Toggle a reaction on an irvc message. Allowed reactions are +1, -1, heart, and laugh.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"message_id": map[string]any{"type": "integer", "description": "Message id"},
-				"reaction":   map[string]any{"type": "string", "description": "Unicode emoji (such as 👍) or custom :name: emoji"},
+				"reaction":   map[string]any{"type": "string", "enum": []string{"+1", "-1", "heart", "laugh"}},
 			},
 			"required": []string{"message_id", "reaction"},
 		},

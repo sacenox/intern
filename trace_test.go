@@ -167,16 +167,6 @@ func TestClassifyTraceAndLinks(t *testing.T) {
 			wantKind: "check",
 		},
 		{
-			name: "intern_catchup read",
-			entry: TraceEntry{
-				Source:  "mcp",
-				Tool:    "intern_catchup",
-				Command: `{"channel_id":55}`,
-			},
-			wantCat:  "read",
-			wantKind: "mcp",
-		},
-		{
 			name: "issue url link",
 			entry: TraceEntry{
 				Source:  "hook:post",
@@ -212,7 +202,6 @@ func TestClassifyTraceAndLinks(t *testing.T) {
 }
 
 func TestPostToolHookRecordsToDaemonAndLinksActiveEvent(t *testing.T) {
-	t.Setenv("INTERN_ACP", "")
 	dir := t.TempDir()
 	q, err := openEventQueue(dir)
 	if err != nil {

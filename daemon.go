@@ -72,40 +72,24 @@ type Daemon struct {
 	lastEventAt  time.Time
 }
 
-type runningDaemon struct {
-	daemon   *Daemon
-	ln       net.Listener
-	srv      *http.Server
-	uiSrv    *http.Server
-	cancel   context.CancelFunc
-	done     chan struct{}
-	serveErr error
-	once     sync.Once
-}
-
-func startDaemon(cfg Config) (*runningDaemon, error) {
+func runDaemon(cfg Config) error {
 	if cfg.IrvcURL == "" {
-		return nil, errors.New("irvc_url is required: set INTERN_IRVC_URL, --irvc-url, or config.json")
+		return errors.New("irvc_url is required: set INTERN_IRVC_URL, --irvc-url, or config.json")
 	}
-	token, err := cfg.resolveToken()
-	if err != nil {
-		return nil, err
+	if cfg.Token == "" {
+		return errors.New("INTERN_IRVC_TOKEN is required in the environment")
 	}
-	if token == "" {
-		return nil, errors.New("irvc token is required: run \"intern login\" or set INTERN_IRVC_TOKEN")
-	}
-	cfg.Token = token
 	q, err := openEventQueue(cfg.StateDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	cs, err := openChannelStore(cfg.StateDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	tr, err := openTraceStore(cfg.StateDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	d := &Daemon{
@@ -121,8 +105,12 @@ func startDaemon(cfg Config) (*runningDaemon, error) {
 
 	ln, err := listenUnix(cfg.SocketPath)
 	if err != nil {
-		return nil, err
+		return err
 	}
+	defer func() {
+		ln.Close()
+		os.Remove(cfg.SocketPath)
+	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", d.handleStatus)
@@ -138,22 +126,19 @@ func startDaemon(cfg Config) (*runningDaemon, error) {
 	mux.HandleFunc("POST /read", d.handleRead)
 	mux.HandleFunc("POST /typing", d.handleTyping)
 	mux.HandleFunc("POST /approve", d.handleApprove)
-	mux.HandleFunc("POST /ack", d.handleAck)
 	mux.HandleFunc("POST /traces", d.handlePostTrace)
 	mux.HandleFunc("GET /traces", d.handleGetTraces)
 	mux.HandleFunc("GET /traces/stream", d.handleTracesStream)
 
 	srv := &http.Server{Handler: mux}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
 	var uiSrv *http.Server
 	if addr := strings.TrimSpace(cfg.UIListen); addr != "" {
 		uiLn, err := net.Listen("tcp", addr)
 		if err != nil {
-			cancel()
-			_ = ln.Close()
-			_ = os.Remove(cfg.SocketPath)
-			return nil, fmt.Errorf("listen ui %s: %w", addr, err)
+			return fmt.Errorf("listen ui %s: %w", addr, err)
 		}
 		uiSrv = &http.Server{Handler: newDaemonUIHandler(d)}
 		go func() {
@@ -164,67 +149,23 @@ func startDaemon(cfg Config) (*runningDaemon, error) {
 		}()
 	}
 
-	rd := &runningDaemon{
-		daemon: d,
-		ln:     ln,
-		srv:    srv,
-		uiSrv:  uiSrv,
-		cancel: cancel,
-		done:   make(chan struct{}),
-	}
-
 	go d.connectLoop(ctx)
 	go func() {
-		err := srv.Serve(ln)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			rd.serveErr = err
+		<-ctx.Done()
+		d.closeWS()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		if uiSrv != nil {
+			_ = uiSrv.Shutdown(shutCtx)
 		}
-		close(rd.done)
 	}()
 
 	logger.Printf("intern daemon listening on %s (irvc=%s)", cfg.SocketPath, cfg.IrvcURL)
-	return rd, nil
-}
-
-func (rd *runningDaemon) Close() error {
-	rd.once.Do(func() {
-		rd.cancel()
-		rd.daemon.closeWS()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = rd.srv.Shutdown(shutCtx)
-		if rd.uiSrv != nil {
-			_ = rd.uiSrv.Shutdown(shutCtx)
-		}
-		_ = rd.ln.Close()
-		_ = os.Remove(rd.daemon.cfg.SocketPath)
-		<-rd.done
-	})
-	return rd.serveErr
-}
-
-func runDaemon(cfg Config) error {
-	rd, err := startDaemon(cfg)
-	if err != nil {
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-	select {
-	case <-ctx.Done():
-		return rd.Close()
-	case <-rd.done:
-		return rd.Close()
-	}
-}
-
-func socketListening(path string) bool {
-	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
+	return nil
 }
 
 func listenUnix(path string) (net.Listener, error) {
@@ -723,28 +664,6 @@ func (d *Daemon) channelLabel(channelID int64) string {
 	return "#" + ch.Name
 }
 
-func (d *Daemon) botUsername() string {
-	d.mu.RLock()
-	name := d.self.Username
-	d.mu.RUnlock()
-	return name
-}
-
-func (d *Daemon) handleAck(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Seqs []int64 `json:"seqs"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Seqs) == 0 {
-		writeErr(w, http.StatusBadRequest, errors.New("seqs is required"))
-		return
-	}
-	if err := d.queue.Ack(req.Seqs...); err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
 func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -752,7 +671,6 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	once := r.URL.Query().Get("once") == "1"
-	noAck := r.URL.Query().Get("ack") == "0" || r.URL.Query().Get("ack") == "false"
 	channelFilter := strings.TrimSpace(r.URL.Query().Get("channel"))
 	includeContext := d.cfg.watchContextEnabled()
 	switch strings.TrimSpace(r.URL.Query().Get("context")) {
@@ -791,7 +709,7 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 				if d.channelState != nil && ev.MessageID > res.LatestID {
 					_ = d.channelState.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
 				}
-				if shouldEmitWatchContext(ev, res, d.botUsername()) {
+				if shouldEmitWatchContext(ev, res) {
 					if block := formatContextBlock(res); block != "" {
 						if _, err := io.WriteString(w, block); err != nil {
 							return err
@@ -805,10 +723,7 @@ func (d *Daemon) handleWatch(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 		lastSeq = ev.Seq
 		d.recordActiveEvent(ev)
-		if noAck {
-			return nil
-		}
-		return d.queue.Ack(ev.Seq)
+		return d.queue.Advance(ev.Seq)
 	}
 
 	if len(backlog) > 0 {
@@ -990,7 +905,7 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 		Reaction  string `json:"reaction"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MessageID <= 0 || strings.TrimSpace(req.Reaction) == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("messageId and reaction (Unicode emoji or :name:) are required"))
+		writeErr(w, http.StatusBadRequest, errors.New("messageId and reaction (+1, -1, heart, laugh) are required"))
 		return
 	}
 	start := time.Now()

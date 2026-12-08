@@ -6,9 +6,8 @@ Headless chat bridge and MCP sidecar that lets any coding agent act as a general
 
 ## Architecture
 
-- `intern acp` runs the daemon in-process (or attaches to an existing daemon on `intern.sock`) and drives `agy acp --sandbox` (or another ACP server via `acp_command`), attaching `intern mcp` automatically, persisting the ACP session ID in `$XDG_STATE_HOME/intern/acp_session.json`, feeding drained `EVENT` and `CONTEXT` batches as turns, recording tool call traces, auto-allowing `intern`'s own chat MCP tools, and routing every other `session/request_permission` (including outside-sandbox host commands) to `irvc` for human approval (`👍` or `👎`, or `y` or `n`).
-- `intern daemon` runs only the `irvc` WebSocket bridge and Unix socket (`$XDG_RUNTIME_DIR/intern.sock`, `0600`) when you want headless-only mode for an external agent using `intern watch` and `intern mcp`.
-- `intern login` verifies the bot token against `irvc` and stores it in `$XDG_CONFIG_HOME/intern/token` (`0600`, refused if group or world readable). `INTERN_IRVC_TOKEN` overrides the file when set. The coding agent never sees the token.
+- `intern daemon` holds `INTERN_IRVC_TOKEN`, stays connected to `irvc` over `/api/ws`, catches up unread DMs and direct `@intern` mentions on start and reconnect, tracks per-channel read cursors and active thread replies in `$XDG_STATE_HOME/intern/channels.json`, appends each event to `$XDG_STATE_HOME/intern/events.jsonl` and each trace to `$XDG_STATE_HOME/intern/traces.jsonl`, and serves a local Unix socket at `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
+- `intern watch` streams one `EVENT` line per incoming message followed by a `CONTEXT ... END CONTEXT` block whenever unread channel messages, active thread replies, an older thread root, or a truncated message body exist since the channel's last-seen cursor (`--once` drains any unread backlog as a batch or waits for the next event, then exits; `--no-context` omits context blocks). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks event delivery so events arriving between `--once` runs are never dropped.
 - `intern mcp` runs a stdio MCP server over the daemon socket, and `intern catchup`, `reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `active`, `commit`, `pr`, `hook`, `ui`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
 - `intern ui` serves a local read-only web view (default `127.0.0.1:7337`) that groups `traces.jsonl` under their triggering `events.jsonl` chat requests, promotes external side effects (GitHub PRs and issues, git pushes and commits, SSH commands, MCP calls, approvals, chat replies, and failures), and streams live updates over SSE when the daemon is running. It also works offline directly against `$XDG_STATE_HOME/intern`.
 
@@ -39,21 +38,14 @@ make build
    }
    ```
 
-3. Save the bot token once (`0600` at `$XDG_CONFIG_HOME/intern/token`):
+3. Start the daemon with the token in the environment:
 
    ```sh
-   ./intern login
+   export INTERN_IRVC_TOKEN="irvc_..."
+   ./intern daemon
    ```
 
-4. Start `intern` (one process running both the `irvc` bridge and `agy acp --sandbox`):
-
-   ```sh
-   make run
-   ```
-
-   Pass extra ACP flags with `make run ACP_ARGS="--new-session --cwd /home/you/repos"`.
-
-5. To run headless-only with an external agent instead of ACP, run `./intern daemon` and wire `./intern mcp`, `./intern watch`, and [skills/intern/SKILL.md](skills/intern/SKILL.md).
+4. Register `./intern mcp` in your coding agent (or use the CLI commands directly), install [skills/intern/SKILL.md](skills/intern/SKILL.md), open your coding agent in your repos folder, and tell it to use the `intern` skill.
 
 ## Agent lifecycle hooks
 
@@ -132,19 +124,15 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Fallback DM username or channel ID for `intern approve` (defaults to first approver DM) |
 | `approval_users` | `INTERN_APPROVAL_USERS` | none | Usernames authorized to approve commands (defaults to `allowed_dm_users`) |
 | `approval_allow_channel_members` | `INTERN_APPROVAL_ALLOW_CHANNEL_MEMBERS` | none | Allow any non-bot member of an allowed shared channel to approve or deny commands posted in that channel |
-| `approval_allow` | `INTERN_APPROVAL_ALLOW` | none | Command prefixes or `*` globs auto-allowed by `intern acp` and `intern hook pre-tool` without prompting in chat |
+| `approval_allow` | `INTERN_APPROVAL_ALLOW` | none | Command prefixes or `*` globs auto-allowed by `intern hook pre-tool` without prompting in chat |
 | `approval_ask` | `INTERN_APPROVAL_ASK` | none | Command prefixes or `*` globs that always prompt in chat (overrides `approval_allow`) |
 | `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
 | `users` | none | none | Map of chat usernames to `{"name", "email"}` used by `intern commit` for `Co-Authored-By` trailers |
-| `enforce_git_tools` | `INTERN_ENFORCE_GIT_TOOLS` | none | When true, `intern acp` and `intern hook pre-tool` deny raw `git commit` and `gh pr create` in favor of `intern commit` and `intern pr` |
+| `enforce_git_tools` | `INTERN_ENFORCE_GIT_TOOLS` | none | When true, `intern hook pre-tool` denies raw `git commit` and `gh pr create` in favor of `intern commit` and `intern pr` |
 | `watch_context` | `INTERN_WATCH_CONTEXT` | `--no-context` | Attach unread channel and thread context blocks to `intern watch` events (default `true`) |
 | `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages loaded on a channel's first catch-up before a cursor exists (default `50`) |
 | `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up once a cursor exists (default `200`) |
-| `acp_command` | `INTERN_ACP_COMMAND` | `--cmd` | Command and args for `intern acp` (default `["agy", "acp", "--sandbox"]`) |
-| `acp_model` | `INTERN_ACP_MODEL` | `--model` | Optional ACP model ID selected via `session/set_model` |
-| `acp_mode` | `INTERN_ACP_MODE` | `--mode` | ACP session mode selected via `session/set_mode` (default `auto`, where `agy` auto-allows safe commands and routes gated permission requests to `irvc`; set `none` to skip) |
-| `token_file` | `INTERN_TOKEN_FILE` | `--token-file` | Path to `0600` bot token file (default `$XDG_CONFIG_HOME/intern/token`) |
-| none | `INTERN_IRVC_TOKEN` | none | Optional bot bearer token override (takes precedence over `token_file`) |
+| none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |
 
 ## Development
 

@@ -34,7 +34,6 @@ type EventQueue struct {
 	events      []QueueEvent
 	seenMsgIDs  map[int64]bool
 	cursor      int64
-	acked       map[int64]bool
 	subscribers map[chan QueueEvent]struct{}
 }
 
@@ -46,7 +45,6 @@ func openEventQueue(stateDir string) (*EventQueue, error) {
 		eventsPath:  filepath.Join(stateDir, "events.jsonl"),
 		cursorPath:  filepath.Join(stateDir, "cursor"),
 		seenMsgIDs:  map[int64]bool{},
-		acked:       map[int64]bool{},
 		subscribers: map[chan QueueEvent]struct{}{},
 	}
 	if err := q.load(); err != nil {
@@ -66,30 +64,14 @@ func (q *EventQueue) load() error {
 	}
 
 	if raw, err := os.ReadFile(q.cursorPath); err == nil {
-		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
-		if len(lines) > 0 && strings.TrimSpace(lines[0]) != "" {
-			n, err := strconv.ParseInt(strings.TrimSpace(lines[0]), 10, 64)
+		val := strings.TrimSpace(string(raw))
+		if val != "" {
+			n, err := strconv.ParseInt(val, 10, 64)
 			if err != nil {
 				return fmt.Errorf("parse %s: %w", q.cursorPath, err)
 			}
 			q.cursor = n
 		}
-		if len(lines) > 1 {
-			for _, part := range strings.Split(lines[1], ",") {
-				s := strings.TrimSpace(part)
-				if s == "" {
-					continue
-				}
-				n, err := strconv.ParseInt(s, 10, 64)
-				if err != nil {
-					return fmt.Errorf("parse %s acked: %w", q.cursorPath, err)
-				}
-				if n > q.cursor {
-					q.acked[n] = true
-				}
-			}
-		}
-		q.compactAckedLocked()
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read %s: %w", q.cursorPath, err)
 	}
@@ -163,74 +145,21 @@ func (q *EventQueue) Append(ev QueueEvent) (QueueEvent, bool, error) {
 	return ev, true, nil
 }
 
-func (q *EventQueue) compactAckedLocked() {
-	for q.acked[q.cursor+1] {
-		delete(q.acked, q.cursor+1)
-		q.cursor++
-	}
-	for seq := range q.acked {
-		if seq <= q.cursor {
-			delete(q.acked, seq)
-		}
-	}
-}
-
-func (q *EventQueue) saveCursorLocked() error {
-	var b strings.Builder
-	b.WriteString(strconv.FormatInt(q.cursor, 10))
-	b.WriteByte('\n')
-	if len(q.acked) > 0 {
-		seqs := make([]int64, 0, len(q.acked))
-		for seq := range q.acked {
-			seqs = append(seqs, seq)
-		}
-		for i := 1; i < len(seqs); i++ {
-			for j := i; j > 0 && seqs[j-1] > seqs[j]; j-- {
-				seqs[j-1], seqs[j] = seqs[j], seqs[j-1]
-			}
-		}
-		for i, seq := range seqs {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteString(strconv.FormatInt(seq, 10))
-		}
-		b.WriteByte('\n')
-	}
-	tmp := q.cursorPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(b.String()), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, q.cursorPath)
-}
-
 func (q *EventQueue) Advance(seq int64) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if seq <= q.cursor {
 		return nil
 	}
+	tmp := q.cursorPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(seq, 10)+"\n"), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, q.cursorPath); err != nil {
+		return err
+	}
 	q.cursor = seq
-	q.compactAckedLocked()
-	return q.saveCursorLocked()
-}
-
-func (q *EventQueue) Ack(seqs ...int64) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	changed := false
-	for _, seq := range seqs {
-		if seq <= q.cursor || q.acked[seq] {
-			continue
-		}
-		q.acked[seq] = true
-		changed = true
-	}
-	if !changed {
-		return nil
-	}
-	q.compactAckedLocked()
-	return q.saveCursorLocked()
+	return nil
 }
 
 func (q *EventQueue) BacklogAndSubscribe(channelFilter string) ([]QueueEvent, chan QueueEvent, func()) {
@@ -238,7 +167,7 @@ func (q *EventQueue) BacklogAndSubscribe(channelFilter string) ([]QueueEvent, ch
 	defer q.mu.Unlock()
 	var backlog []QueueEvent
 	for _, ev := range q.events {
-		if ev.Seq > q.cursor && !q.acked[ev.Seq] && matchesChannel(ev, channelFilter) {
+		if ev.Seq > q.cursor && matchesChannel(ev, channelFilter) {
 			backlog = append(backlog, ev)
 		}
 	}
@@ -258,7 +187,7 @@ func (q *EventQueue) Stats() (total int, unread int, cursor int64) {
 	total = len(q.events)
 	cursor = q.cursor
 	for _, ev := range q.events {
-		if ev.Seq > q.cursor && !q.acked[ev.Seq] {
+		if ev.Seq > q.cursor {
 			unread++
 		}
 	}

@@ -182,12 +182,7 @@ func serveStandaloneUIStream(w http.ResponseWriter, r *http.Request, stateDir st
 	if client != nil {
 		if resp, err := client.StreamTraces(r.Context()); err == nil {
 			defer resp.Body.Close()
-			statusPayload := map[string]any{"live": true}
-			if st, err := client.Status(); err == nil {
-				statusPayload["connected"] = st.Connected
-				statusPayload["botUser"] = st.BotUser
-			}
-			_ = writeSSE(w, "status", statusPayload)
+			_ = writeSSE(w, "status", map[string]any{"live": true})
 			flusher.Flush()
 			sc := bufio.NewScanner(resp.Body)
 			sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)

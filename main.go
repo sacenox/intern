@@ -16,11 +16,7 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  login [--stdin] [--no-verify]                         verify and save irvc bot token to a 0600 file
-  logout                                                remove the saved irvc bot token file
-  acp [--channel <id|name>] [--cwd DIR] [--model ID] [--mode MODE] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox] [--no-context] [--timeout SEC]
-                                                        run daemon in-process (if not running), drive agy over ACP, and route approvals to irvc
-  daemon                                                connect to irvc and serve local Unix socket only
+  daemon                                                connect to irvc and serve local Unix socket
   watch [--once] [--channel <id|name>] [--no-context]   stream incoming chat events and unread channel context
   mcp                                                   run the stdio MCP server
   status                                                print daemon status as JSON
@@ -32,14 +28,14 @@ Commands:
                                                         print recent messages in a channel or DM
   thread <message_id>                                   print a thread root and its replies
   reply <channel_id> [--reply-to ID] [--thread ID] ...  send a message and mark the channel read
-  react <message_id> <emoji>                            toggle a reaction on a message (Unicode emoji or :name:)
+  react <message_id> <+1|-1|heart|laugh>                toggle a reaction on a message
   upload <channel_id> [--reply-to ID] [--thread ID] <file> [caption...]
                                                         upload media and post it in a channel or DM
   read <channel_id>                                     mark a channel or DM as read
   typing <channel_id>                                   send a typing indicator
   approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] [--tool NAME] <command...>
                                                         request approval in chat (exit 0=ok, 2=deny, 3=timeout)
-  commit [--repo DIR] [--co-author "Name <email>"] [--no-co-author] [git commit args...]
+  commit [--repo DIR] [--co-author "Name <email>"] [git commit args...]
                                                         run git commit with deterministic Co-Authored-By trailer
   pr [--repo-dir DIR] [--body TEXT | --body-file PATH] [gh pr create args...]
                                                         run gh pr create with deterministic chat context footer
@@ -55,10 +51,9 @@ Global flags:
   --repos-dir PATH    root folder holding repositories (env: INTERN_REPOS_DIR)
   --socket PATH       daemon Unix socket path (env: INTERN_SOCKET)
   --state-dir PATH    state directory for queue and cursor (env: INTERN_STATE_DIR)
-  --token-file PATH   token file path (default: $XDG_CONFIG_HOME/intern/token, env: INTERN_TOKEN_FILE)
 
 Environment:
-  INTERN_IRVC_TOKEN   optional bot bearer token override (otherwise read from token file)
+  INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)
 `
 
 type exitError struct {
@@ -92,7 +87,6 @@ func runCLI(args []string) error {
 	fs.StringVar(&overrides.ReposDir, "repos-dir", "", "")
 	fs.StringVar(&overrides.SocketPath, "socket", "", "")
 	fs.StringVar(&overrides.StateDir, "state-dir", "", "")
-	fs.StringVar(&overrides.TokenFile, "token-file", "", "")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -112,55 +106,8 @@ func runCLI(args []string) error {
 	client := newDaemonClient(cfg.SocketPath)
 
 	switch rest[0] {
-	case "login":
-		lfs := flag.NewFlagSet("intern login", flag.ContinueOnError)
-		fromStdin := lfs.Bool("stdin", false, "")
-		noVerify := lfs.Bool("no-verify", false, "")
-		if err := lfs.Parse(rest[1:]); err != nil {
-			return err
-		}
-		return runLogin(cfg, *fromStdin, *noVerify)
-	case "logout":
-		return runLogout(cfg)
 	case "daemon":
 		return runDaemon(cfg)
-	case "acp":
-		afs := flag.NewFlagSet("intern acp", flag.ContinueOnError)
-		defaultMode := strings.TrimSpace(cfg.ACPMode)
-		if defaultMode == "" {
-			defaultMode = "auto"
-		}
-		opts := acpOptions{
-			ConfigPath: configPath,
-			Model:      cfg.ACPModel,
-			Mode:       defaultMode,
-			TimeoutSec: cfg.ApprovalTimeoutSec,
-		}
-		var cmdStr string
-		var noSandbox bool
-		afs.StringVar(&opts.Channel, "channel", "", "")
-		afs.StringVar(&opts.Cwd, "cwd", "", "")
-		afs.StringVar(&opts.Model, "model", cfg.ACPModel, "")
-		afs.StringVar(&opts.Mode, "mode", defaultMode, "")
-		afs.StringVar(&cmdStr, "cmd", "", "")
-		afs.StringVar(&opts.SessionID, "session", "", "")
-		afs.BoolVar(&opts.NewSession, "new-session", false, "")
-		afs.BoolVar(&noSandbox, "no-sandbox", false, "")
-		afs.BoolVar(&opts.NoContext, "no-context", false, "")
-		afs.IntVar(&opts.TimeoutSec, "timeout", cfg.ApprovalTimeoutSec, "")
-		if err := afs.Parse(rest[1:]); err != nil {
-			return err
-		}
-		if strings.TrimSpace(cmdStr) != "" {
-			opts.Command = strings.Fields(cmdStr)
-		} else if len(cfg.ACPCommand) > 0 {
-			opts.Command = append([]string(nil), cfg.ACPCommand...)
-		} else if noSandbox {
-			opts.Command = []string{"agy", "acp"}
-		} else {
-			opts.Command = []string{"agy", "acp", "--sandbox"}
-		}
-		return runACP(cfg, client, opts)
 	case "watch":
 		wfs := flag.NewFlagSet("intern watch", flag.ContinueOnError)
 		once := wfs.Bool("once", false, "")
@@ -295,7 +242,7 @@ func runCLI(args []string) error {
 		return nil
 	case "react":
 		if len(rest) != 3 {
-			return errors.New("usage: intern react <message_id> <emoji>")
+			return errors.New("usage: intern react <message_id> <+1|-1|heart|laugh>")
 		}
 		msgID, err := parseID(rest[1], "message_id")
 		if err != nil {
@@ -364,7 +311,7 @@ func runCLI(args []string) error {
 		}
 		cmd := strings.Join(afs.Args(), " ")
 		if strings.TrimSpace(cmd) == "" {
-			return errors.New("usage: intern approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] [--tool NAME] <command...>")
+			return errors.New("usage: intern approve [--channel TARGET] [--timeout SEC] [--cwd DIR] [--reason TEXT] <command...>")
 		}
 		res, err := client.Approve(ApprovalRequest{
 			Command:    cmd,

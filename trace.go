@@ -348,7 +348,7 @@ func inferCategoryAndKind(entry *TraceEntry) (string, string) {
 		return "effect", "github"
 	case "call_mcp_tool":
 		return "effect", "mcp"
-	case "intern_status", "intern_channels", "intern_catchup", "intern_history", "intern_thread", "intern_mark_read", "intern_typing":
+	case "intern_status", "intern_channels", "intern_history", "intern_thread", "intern_mark_read", "intern_typing":
 		return "read", "mcp"
 	case "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file":
 		return "milestone", "file"
@@ -397,7 +397,7 @@ func classifyShellSegment(seg string) (string, string, int) {
 	switch bin {
 	case "intern":
 		sub := firstPositional(args, map[string]bool{
-			"--config": true, "--irvc-url": true, "--repos-dir": true, "--socket": true, "--state-dir": true, "--token-file": true,
+			"--config": true, "--irvc-url": true, "--repos-dir": true, "--socket": true, "--state-dir": true,
 		})
 		switch sub {
 		case "commit":
@@ -408,7 +408,7 @@ func classifyShellSegment(seg string) (string, string, int) {
 			return "effect", "chat", 90
 		case "approve":
 			return "approval", "approval", 90
-		case "status", "active", "channels", "catchup", "history", "thread", "watch":
+		case "status", "active", "channels", "history", "thread", "watch":
 			return "read", "read", 10
 		}
 	case "gh":

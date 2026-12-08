@@ -36,10 +36,6 @@ type Config struct {
 	WatchContext                *bool                   `json:"watch_context,omitempty"`
 	ContextInitialLimit         int                     `json:"context_initial_limit,omitempty"`
 	ContextMaxMessages          int                     `json:"context_max_messages,omitempty"`
-	ACPCommand                  []string                `json:"acp_command,omitempty"`
-	ACPModel                    string                  `json:"acp_model,omitempty"`
-	ACPMode                     string                  `json:"acp_mode,omitempty"`
-	TokenFile                   string                  `json:"token_file,omitempty"`
 	Token                       string                  `json:"-"`
 }
 
@@ -149,18 +145,6 @@ func loadConfig(path string, overrides Config) (Config, error) {
 			cfg.ContextMaxMessages = n
 		}
 	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_COMMAND")); v != "" {
-		cfg.ACPCommand = strings.Fields(v)
-	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODEL")); v != "" {
-		cfg.ACPModel = v
-	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODE")); v != "" {
-		cfg.ACPMode = v
-	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_TOKEN_FILE")); v != "" {
-		cfg.TokenFile = v
-	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
 
 	if overrides.IrvcURL != "" {
@@ -178,9 +162,6 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if overrides.UIListen != "" {
 		cfg.UIListen = overrides.UIListen
 	}
-	if overrides.TokenFile != "" {
-		cfg.TokenFile = overrides.TokenFile
-	}
 
 	cfg.IrvcURL = strings.TrimRight(strings.TrimSpace(cfg.IrvcURL), "/")
 	if cfg.SocketPath == "" {
@@ -188,9 +169,6 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir()
-	}
-	if strings.TrimSpace(cfg.TokenFile) == "" {
-		cfg.TokenFile = defaultTokenPath(path)
 	}
 	if cfg.ApprovalTimeoutSec <= 0 {
 		cfg.ApprovalTimeoutSec = 180

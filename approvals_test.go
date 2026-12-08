@@ -109,7 +109,6 @@ func TestApprovalChannelMembersPolicy(t *testing.T) {
 }
 
 func TestHookPreToolAndStop(t *testing.T) {
-	t.Setenv("INTERN_ACP", "")
 	var watchers int64
 	var approveStatus = "approved"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -259,7 +258,6 @@ func TestActiveApprovalRoutingAndFallback(t *testing.T) {
 }
 
 func TestCommandAutoAllowAndAskPrecedence(t *testing.T) {
-	t.Setenv("INTERN_ACP", "")
 	allow := []string{"gh pr view", "gh issue view", "python3 /tmp/*", "git *"}
 	ask := []string{"git * push*", "gh pr merge*"}
 
