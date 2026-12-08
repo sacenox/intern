@@ -295,7 +295,7 @@ func runCLI(args []string) error {
 		return nil
 	case "react":
 		if len(rest) != 3 {
-			return errors.New("usage: intern react <message_id> <+1|-1|heart|laugh>")
+			return errors.New("usage: intern react <message_id> <emoji>")
 		}
 		msgID, err := parseID(rest[1], "message_id")
 		if err != nil {
