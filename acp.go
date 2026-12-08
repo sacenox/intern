@@ -362,6 +362,13 @@ func runACP(cfg Config, client *DaemonClient, opts acpOptions) error {
 	opts.Cwd = absCwd
 
 	logger := log.New(os.Stderr, "", log.LstdFlags)
+	if !socketListening(cfg.SocketPath) {
+		rd, err := startDaemon(cfg)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rd.Close() }()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 

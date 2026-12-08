@@ -72,24 +72,40 @@ type Daemon struct {
 	lastEventAt  time.Time
 }
 
-func runDaemon(cfg Config) error {
+type runningDaemon struct {
+	daemon   *Daemon
+	ln       net.Listener
+	srv      *http.Server
+	uiSrv    *http.Server
+	cancel   context.CancelFunc
+	done     chan struct{}
+	serveErr error
+	once     sync.Once
+}
+
+func startDaemon(cfg Config) (*runningDaemon, error) {
 	if cfg.IrvcURL == "" {
-		return errors.New("irvc_url is required: set INTERN_IRVC_URL, --irvc-url, or config.json")
+		return nil, errors.New("irvc_url is required: set INTERN_IRVC_URL, --irvc-url, or config.json")
 	}
-	if cfg.Token == "" {
-		return errors.New("INTERN_IRVC_TOKEN is required in the environment")
+	token, err := cfg.resolveToken()
+	if err != nil {
+		return nil, err
 	}
+	if token == "" {
+		return nil, errors.New("irvc token is required: run \"intern login\" or set INTERN_IRVC_TOKEN")
+	}
+	cfg.Token = token
 	q, err := openEventQueue(cfg.StateDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	cs, err := openChannelStore(cfg.StateDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tr, err := openTraceStore(cfg.StateDir)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	d := &Daemon{
@@ -105,12 +121,8 @@ func runDaemon(cfg Config) error {
 
 	ln, err := listenUnix(cfg.SocketPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer func() {
-		ln.Close()
-		os.Remove(cfg.SocketPath)
-	}()
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", d.handleStatus)
@@ -131,14 +143,16 @@ func runDaemon(cfg Config) error {
 	mux.HandleFunc("GET /traces/stream", d.handleTracesStream)
 
 	srv := &http.Server{Handler: mux}
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
 
 	var uiSrv *http.Server
 	if addr := strings.TrimSpace(cfg.UIListen); addr != "" {
 		uiLn, err := net.Listen("tcp", addr)
 		if err != nil {
-			return fmt.Errorf("listen ui %s: %w", addr, err)
+			cancel()
+			_ = ln.Close()
+			_ = os.Remove(cfg.SocketPath)
+			return nil, fmt.Errorf("listen ui %s: %w", addr, err)
 		}
 		uiSrv = &http.Server{Handler: newDaemonUIHandler(d)}
 		go func() {
@@ -149,23 +163,67 @@ func runDaemon(cfg Config) error {
 		}()
 	}
 
+	rd := &runningDaemon{
+		daemon: d,
+		ln:     ln,
+		srv:    srv,
+		uiSrv:  uiSrv,
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+
 	go d.connectLoop(ctx)
 	go func() {
-		<-ctx.Done()
-		d.closeWS()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
-		if uiSrv != nil {
-			_ = uiSrv.Shutdown(shutCtx)
+		err := srv.Serve(ln)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			rd.serveErr = err
 		}
+		close(rd.done)
 	}()
 
 	logger.Printf("intern daemon listening on %s (irvc=%s)", cfg.SocketPath, cfg.IrvcURL)
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	return rd, nil
+}
+
+func (rd *runningDaemon) Close() error {
+	rd.once.Do(func() {
+		rd.cancel()
+		rd.daemon.closeWS()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = rd.srv.Shutdown(shutCtx)
+		if rd.uiSrv != nil {
+			_ = rd.uiSrv.Shutdown(shutCtx)
+		}
+		_ = rd.ln.Close()
+		_ = os.Remove(rd.daemon.cfg.SocketPath)
+		<-rd.done
+	})
+	return rd.serveErr
+}
+
+func runDaemon(cfg Config) error {
+	rd, err := startDaemon(cfg)
+	if err != nil {
 		return err
 	}
-	return nil
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	select {
+	case <-ctx.Done():
+		return rd.Close()
+	case <-rd.done:
+		return rd.Close()
+	}
+}
+
+func socketListening(path string) bool {
+	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func listenUnix(path string) (net.Listener, error) {

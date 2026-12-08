@@ -16,9 +16,11 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon                                                connect to irvc and serve local Unix socket
+  login [--stdin] [--no-verify]                         verify and save irvc bot token to a 0600 file
+  logout                                                remove the saved irvc bot token file
   acp [--channel <id|name>] [--cwd DIR] [--model ID] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox]
-                                                        drive agy over ACP and route approvals to irvc
+                                                        run daemon in-process (if not running), drive agy over ACP, and route approvals to irvc
+  daemon                                                connect to irvc and serve local Unix socket only
   watch [--once] [--channel <id|name>] [--no-context]   stream incoming chat events and unread channel context
   mcp                                                   run the stdio MCP server
   status                                                print daemon status as JSON
@@ -53,9 +55,10 @@ Global flags:
   --repos-dir PATH    root folder holding repositories (env: INTERN_REPOS_DIR)
   --socket PATH       daemon Unix socket path (env: INTERN_SOCKET)
   --state-dir PATH    state directory for queue and cursor (env: INTERN_STATE_DIR)
+  --token-file PATH   token file path (default: $XDG_CONFIG_HOME/intern/token, env: INTERN_TOKEN_FILE)
 
 Environment:
-  INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)
+  INTERN_IRVC_TOKEN   optional bot bearer token override (otherwise read from token file)
 `
 
 type exitError struct {
@@ -89,6 +92,7 @@ func runCLI(args []string) error {
 	fs.StringVar(&overrides.ReposDir, "repos-dir", "", "")
 	fs.StringVar(&overrides.SocketPath, "socket", "", "")
 	fs.StringVar(&overrides.StateDir, "state-dir", "", "")
+	fs.StringVar(&overrides.TokenFile, "token-file", "", "")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -108,6 +112,16 @@ func runCLI(args []string) error {
 	client := newDaemonClient(cfg.SocketPath)
 
 	switch rest[0] {
+	case "login":
+		lfs := flag.NewFlagSet("intern login", flag.ContinueOnError)
+		fromStdin := lfs.Bool("stdin", false, "")
+		noVerify := lfs.Bool("no-verify", false, "")
+		if err := lfs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		return runLogin(cfg, *fromStdin, *noVerify)
+	case "logout":
+		return runLogout(cfg)
 	case "daemon":
 		return runDaemon(cfg)
 	case "acp":
