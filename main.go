@@ -18,7 +18,7 @@ Usage:
 Commands:
   login [--stdin] [--no-verify]                         verify and save irvc bot token to a 0600 file
   logout                                                remove the saved irvc bot token file
-  acp [--channel <id|name>] [--cwd DIR] [--model ID] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox]
+  acp [--channel <id|name>] [--cwd DIR] [--model ID] [--mode MODE] [--cmd CMD] [--session ID] [--new-session] [--no-sandbox]
                                                         run daemon in-process (if not running), drive agy over ACP, and route approvals to irvc
   daemon                                                connect to irvc and serve local Unix socket only
   watch [--once] [--channel <id|name>] [--no-context]   stream incoming chat events and unread channel context
@@ -126,9 +126,14 @@ func runCLI(args []string) error {
 		return runDaemon(cfg)
 	case "acp":
 		afs := flag.NewFlagSet("intern acp", flag.ContinueOnError)
+		defaultMode := strings.TrimSpace(cfg.ACPMode)
+		if defaultMode == "" {
+			defaultMode = "auto"
+		}
 		opts := acpOptions{
 			ConfigPath: configPath,
 			Model:      cfg.ACPModel,
+			Mode:       defaultMode,
 			TimeoutSec: cfg.ApprovalTimeoutSec,
 		}
 		var cmdStr string
@@ -136,6 +141,7 @@ func runCLI(args []string) error {
 		afs.StringVar(&opts.Channel, "channel", "", "")
 		afs.StringVar(&opts.Cwd, "cwd", "", "")
 		afs.StringVar(&opts.Model, "model", cfg.ACPModel, "")
+		afs.StringVar(&opts.Mode, "mode", defaultMode, "")
 		afs.StringVar(&cmdStr, "cmd", "", "")
 		afs.StringVar(&opts.SessionID, "session", "", "")
 		afs.BoolVar(&opts.NewSession, "new-session", false, "")

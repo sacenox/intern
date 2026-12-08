@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -44,6 +45,9 @@ type preToolHookOpts struct {
 }
 
 func runPreToolHook(client *DaemonClient, opts preToolHookOpts, in io.Reader, out io.Writer) error {
+	if os.Getenv("INTERN_ACP") == "1" {
+		return encodeHookJSON(out, map[string]any{})
+	}
 	raw, err := io.ReadAll(io.LimitReader(in, 1024*1024))
 	if err != nil {
 		return encodeHookJSON(out, preToolHookOutput{Decision: "ask"})
@@ -156,6 +160,9 @@ type postToolHookInput struct {
 }
 
 func runPostToolHook(client *DaemonClient, in io.Reader, out io.Writer) error {
+	if os.Getenv("INTERN_ACP") == "1" {
+		return encodeHookJSON(out, map[string]any{})
+	}
 	raw, err := io.ReadAll(io.LimitReader(in, 2*1024*1024))
 	if err != nil {
 		return encodeHookJSON(out, map[string]any{})
@@ -327,6 +334,9 @@ func parseHookResponse(raw json.RawMessage) (string, *int, string) {
 }
 
 func runStopHook(client *DaemonClient, in io.Reader, out io.Writer) error {
+	if os.Getenv("INTERN_ACP") == "1" {
+		return encodeHookJSON(out, stopHookOutput{})
+	}
 	raw, err := io.ReadAll(io.LimitReader(in, 1024*1024))
 	if err != nil {
 		return encodeHookJSON(out, stopHookOutput{})

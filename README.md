@@ -142,6 +142,7 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up once a cursor exists (default `200`) |
 | `acp_command` | `INTERN_ACP_COMMAND` | `--cmd` | Command and args for `intern acp` (default `["agy", "acp", "--sandbox"]`) |
 | `acp_model` | `INTERN_ACP_MODEL` | `--model` | Optional ACP model ID selected via `session/set_model` |
+| `acp_mode` | `INTERN_ACP_MODE` | `--mode` | ACP session mode selected via `session/set_mode` (default `auto`, set `none` to skip) |
 | `token_file` | `INTERN_TOKEN_FILE` | `--token-file` | Path to `0600` bot token file (default `$XDG_CONFIG_HOME/intern/token`) |
 | none | `INTERN_IRVC_TOKEN` | none | Optional bot bearer token override (takes precedence over `token_file`) |
 

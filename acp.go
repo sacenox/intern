@@ -25,6 +25,7 @@ type acpOptions struct {
 	Command    []string
 	Cwd        string
 	Model      string
+	Mode       string
 	Channel    string
 	SessionID  string
 	NewSession bool
@@ -137,7 +138,7 @@ func startACPConn(
 	}
 	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = envWithout(os.Environ(), "INTERN_IRVC_TOKEN")
+	cmd.Env = append(envWithout(os.Environ(), "INTERN_IRVC_TOKEN", "INTERN_ACP"), "INTERN_ACP=1")
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, fmt.Errorf("acp stdin pipe: %w", err)
@@ -541,6 +542,17 @@ func (r *acpRunner) ensureSession(ctx context.Context) error {
 		r.logger.Printf("intern acp started session %s (cwd=%s)", res.SessionID, r.opts.Cwd)
 	}
 
+	if mode := strings.TrimSpace(r.opts.Mode); mode != "" && !strings.EqualFold(mode, "none") {
+		modeCtx, modeCancel := context.WithTimeout(ctx, 10*time.Second)
+		_, modeErr := conn.call(modeCtx, "session/set_mode", map[string]any{
+			"sessionId": r.sessionID,
+			"modeId":    mode,
+		})
+		modeCancel()
+		if modeErr != nil {
+			r.logger.Printf("intern acp set_mode %s failed: %v", mode, modeErr)
+		}
+	}
 	if model := strings.TrimSpace(r.opts.Model); model != "" {
 		setCtx, setCancel := context.WithTimeout(ctx, 10*time.Second)
 		_, setErr := conn.call(setCtx, "session/set_model", map[string]any{

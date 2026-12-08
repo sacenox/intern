@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -114,5 +115,30 @@ func TestEnvWithoutStripsSecret(t *testing.T) {
 	got := envWithout([]string{"PATH=/usr/bin", "INTERN_IRVC_TOKEN=secret", "HOME=/home/u"}, "INTERN_IRVC_TOKEN")
 	if len(got) != 2 || got[0] != "PATH=/usr/bin" || got[1] != "HOME=/home/u" {
 		t.Fatalf("unexpected env: %v", got)
+	}
+}
+
+func TestHooksNoOpUnderInternACP(t *testing.T) {
+	t.Setenv("INTERN_ACP", "1")
+	var out bytes.Buffer
+	if err := runPreToolHook(nil, preToolHookOpts{EnforceGitTools: true}, strings.NewReader(`{"toolCall":{"name":"run_command","args":{"CommandLine":"git commit -m x"}}}`), &out); err != nil {
+		t.Fatalf("runPreToolHook: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("pre-tool output = %q, want {}", out.String())
+	}
+	out.Reset()
+	if err := runPostToolHook(nil, strings.NewReader(`{"toolCall":{"name":"read_file"}}`), &out); err != nil {
+		t.Fatalf("runPostToolHook: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("post-tool output = %q, want {}", out.String())
+	}
+	out.Reset()
+	if err := runStopHook(nil, strings.NewReader(`{"terminationReason":"NO_TOOL_CALL"}`), &out); err != nil {
+		t.Fatalf("runStopHook: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "{}" {
+		t.Fatalf("stop output = %q, want {}", out.String())
 	}
 }
