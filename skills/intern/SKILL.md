@@ -9,11 +9,11 @@ description: Act as the user's generalist coding intern over irvc chat via inter
 
 ## Tools
 
-- `intern_reply(body, mode)`: post a Markdown reply. Channel mentions always thread under the requesting message (or stay inside the existing thread). Top-level DMs reply inline by default (`mode: "thread"` opens a work thread in a DM).
-- `intern_upload(path, caption, mode)`: upload screenshots or recordings. Defaults to a work thread on the requesting message in shared channels.
-- `intern_react(reaction, message_id)`: toggle a Unicode emoji (`👍`, `👎`, `❤️`, `😂`) or `:custom:` reaction (defaults to the triggering message).
-- `intern_catchup`, `intern_history`, `intern_thread`, `intern_channels`: read additional chat context when the injected `CONTEXT` block is truncated or you need older messages.
-- `intern_status`: inspect daemon connection and active session count.
+- `intern_reply(body, mode?, channel_id?)`: post a Markdown reply and mark the channel read. Channel replies always thread under the requesting message (or stay inside an existing thread). Top-level DMs reply inline by default (`mode: "thread"` opens a work thread and keeps subsequent calls in the same turn in that thread).
+- `intern_upload(path, caption?, mode?, channel_id?)`: upload an image or video with an optional caption. Follows the same threading and privacy rules as `intern_reply` (always threads in channels, inline by default in top-level DMs unless `mode: "thread"`).
+- `intern_react(reaction, message_id?)`: toggle a Unicode emoji (`👍`, `👎`, `❤️`, `😂`), shorthand alias (`+1`, `-1`, `heart`, `laugh`), or `:custom:` reaction (`message_id` defaults to the triggering message).
+- `intern_catchup`, `intern_history`, `intern_thread`, `intern_channels`: read additional chat context when the injected `CONTEXT` block is truncated or you need older messages (`channel_id` and `message_id` default to the active request/thread).
+- `intern_status`: inspect daemon connection state, bot identity, repos directory, queue counts, and active session count.
 
 ## Style
 
