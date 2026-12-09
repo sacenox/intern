@@ -228,7 +228,7 @@ func TestCatchupTruncation(t *testing.T) {
 		t.Fatalf("expected newest 5 messages (8..12), got %+v", res.Messages)
 	}
 	block := formatContextBlock(res)
-	if !strings.Contains(block, "truncated=true") || !strings.Contains(block, "intern history 1 --before 8 --since 1") {
+	if !strings.Contains(block, "truncated=true") || !strings.Contains(block, "intern_history(channel_id=1, before=8, since=1)") {
 		t.Fatalf("expected truncation hint in context block:\n%s", block)
 	}
 }
@@ -281,5 +281,53 @@ func TestShouldEmitWatchContext(t *testing.T) {
 	}
 	if !shouldEmitWatchContext(olderThreadEv, olderThreadRes) {
 		t.Fatalf("expected context block for mention inside older thread")
+	}
+}
+
+func TestFreshSessionRecentWindowIncludesThreads(t *testing.T) {
+	src := &stubIrvc{
+		pageSize: 5,
+		messages: map[int64][]IrvcMessage{
+			54: {
+				{ID: 100, ChannelID: 54, Username: "sean", Body: "@intern list issues", CreatedAt: 100, ThreadCount: 1, ThreadLastAt: 101},
+				{ID: 102, ChannelID: 54, Username: "sean", Body: "@intern update the threads issue", CreatedAt: 102},
+			},
+		},
+		threads: map[int64][]IrvcMessage{
+			100: {
+				{ID: 101, ChannelID: 54, Username: "intern", Body: "Open: #37 Add threads view", CreatedAt: 101, ThreadRootID: 100},
+			},
+		},
+	}
+	dir := t.TempDir()
+	store, err := openChannelStore(dir)
+	if err != nil {
+		t.Fatalf("openChannelStore: %v", err)
+	}
+	if err := store.MarkSeen(54, 101, 101); err != nil {
+		t.Fatalf("MarkSeen: %v", err)
+	}
+
+	res, err := catchUpChannelWith(src, store, Config{}, "irvc-dev", catchupOpts{
+		ChannelID:        54,
+		HasExplicitSince: true,
+		SinceID:          0,
+		Limit:            freshSessionRecentLimit,
+	})
+	if err != nil {
+		t.Fatalf("catchUpChannelWith fresh: %v", err)
+	}
+	block := formatContextBlock(res)
+	for _, want := range []string{
+		`100	sean	[replies=1]	@intern list issues`,
+		`  101	intern	[thread=100]	Open: #37 Add threads view`,
+		`102	sean	@intern update the threads issue`,
+	} {
+		if !strings.Contains(block, want) {
+			t.Fatalf("fresh window missing %q:\n%s", want, block)
+		}
+	}
+	if store.Get(54).LastSeenID != 102 {
+		t.Fatalf("expected cursor advanced to 102, got %d", store.Get(54).LastSeenID)
 	}
 }

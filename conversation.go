@@ -558,9 +558,20 @@ func formatContextBlock(res CatchupResult) string {
 		b.WriteByte('\n')
 	}
 	if res.Truncated && len(res.Messages) > 0 {
-		fmt.Fprintf(&b, "... more unread messages exist; run: intern history %d --before %d --since %d\n",
+		fmt.Fprintf(&b, "... more unread messages exist; call intern_history(channel_id=%d, before=%d, since=%d)\n",
 			res.ChannelID, res.Messages[0].ID, res.SinceID)
 	}
 	b.WriteString("END CONTEXT\n")
 	return b.String()
+}
+
+func quoteSingleLine(raw string, maxChars int) string {
+	collapsed := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(collapsed)
+	if len(runes) > maxChars {
+		collapsed = string(runes[:maxChars]) + "..."
+	}
+	collapsed = strings.ReplaceAll(collapsed, `\`, `\\`)
+	collapsed = strings.ReplaceAll(collapsed, `"`, `\"`)
+	return `"` + collapsed + `"`
 }

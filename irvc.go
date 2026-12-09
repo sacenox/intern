@@ -172,17 +172,6 @@ func (c *IrvcClient) SendMessage(channelID int64, body string, replyToID, thread
 	return msg, err
 }
 
-func (c *IrvcClient) EditMessage(messageID int64, body string) (IrvcMessage, error) {
-	var msg IrvcMessage
-	err := c.doJSON(
-		http.MethodPatch,
-		fmt.Sprintf("/api/messages/%d", messageID),
-		map[string]string{"body": body},
-		&msg,
-	)
-	return msg, err
-}
-
 func (c *IrvcClient) Thread(messageID int64) (IrvcMessage, []IrvcMessage, error) {
 	var resp struct {
 		Root    IrvcMessage   `json:"root"`

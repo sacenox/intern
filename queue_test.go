@@ -4,7 +4,7 @@ import (
 	"testing"
 )
 
-func TestEventQueueAppendDedupAndCursor(t *testing.T) {
+func TestEventQueueAppendDedupAndOutOfOrderAck(t *testing.T) {
 	dir := t.TempDir()
 	q, err := openEventQueue(dir)
 	if err != nil {
@@ -13,11 +13,11 @@ func TestEventQueueAppendDedupAndCursor(t *testing.T) {
 
 	ev1, added, err := q.Append(QueueEvent{
 		Kind:        "mention",
-		ChannelID:   1,
+		ChannelID:   54,
 		ChannelType: "text",
-		ChannelName: "general",
+		ChannelName: "irvc-dev",
 		MessageID:   10,
-		Author:      "alice",
+		Author:      "sean",
 		Body:        "@intern check tests",
 	})
 	if err != nil || !added || ev1.Seq != 1 {
@@ -26,9 +26,9 @@ func TestEventQueueAppendDedupAndCursor(t *testing.T) {
 
 	_, added, err = q.Append(QueueEvent{
 		Kind:      "mention",
-		ChannelID: 1,
+		ChannelID: 54,
 		MessageID: 10,
-		Author:    "alice",
+		Author:    "sean",
 		Body:      "duplicate",
 	})
 	if err != nil || added {
@@ -37,57 +37,35 @@ func TestEventQueueAppendDedupAndCursor(t *testing.T) {
 
 	ev2, added, err := q.Append(QueueEvent{
 		Kind:        "dm",
-		ChannelID:   2,
+		ChannelID:   55,
 		ChannelType: "dm",
-		ChannelName: "alice",
+		ChannelName: "sean",
 		MessageID:   11,
-		Author:      "alice",
+		Author:      "sean",
 		Body:        "hello\nworld",
 	})
 	if err != nil || !added || ev2.Seq != 2 {
 		t.Fatalf("second append: ev=%+v added=%v err=%v", ev2, added, err)
 	}
 
-	if err := q.Advance(1); err != nil {
-		t.Fatalf("Advance: %v", err)
+	if err := q.Advance(2); err != nil {
+		t.Fatalf("Advance out-of-order 2: %v", err)
+	}
+	total, unread, cursor := q.Stats()
+	if total != 2 || unread != 1 || cursor != 0 {
+		t.Fatalf("expected cursor 0 while seq 1 pending: total=%d unread=%d cursor=%d", total, unread, cursor)
 	}
 
+	if err := q.Advance(1); err != nil {
+		t.Fatalf("Advance 1: %v", err)
+	}
 	reopened, err := openEventQueue(dir)
 	if err != nil {
 		t.Fatalf("reopen: %v", err)
 	}
-	total, unread, cursor := reopened.Stats()
-	if total != 2 || unread != 1 || cursor != 1 {
-		t.Fatalf("stats after reopen: total=%d unread=%d cursor=%d", total, unread, cursor)
-	}
-
-	backlog, _, unsub := reopened.BacklogAndSubscribe("")
-	defer unsub()
-	if len(backlog) != 1 || backlog[0].Seq != 2 {
-		t.Fatalf("unexpected backlog: %+v", backlog)
-	}
-	line := formatWatchLine(backlog[0])
-	want := `EVENT dm #2 channel=2("alice") scope=private msg=11 by="alice" "hello world"`
-	if line != want {
-		t.Fatalf("formatWatchLine:\n got: %s\nwant: %s", line, want)
-	}
-
-	threadLine := formatWatchLine(QueueEvent{
-		Seq:          3,
-		Kind:         "mention",
-		ChannelID:    1,
-		ChannelType:  "text",
-		ChannelName:  "dev",
-		Scope:        "shared",
-		MessageID:    25,
-		ReplyToID:    20,
-		ThreadRootID: 15,
-		Author:       "alice",
-		Body:         "@intern check",
-	})
-	wantThread := `EVENT mention #3 channel=1("dev") scope=shared msg=25 reply_to=20 thread=15 by="alice" "@intern check"`
-	if threadLine != wantThread {
-		t.Fatalf("formatWatchLine thread:\n got: %s\nwant: %s", threadLine, wantThread)
+	total, unread, cursor = reopened.Stats()
+	if total != 2 || unread != 0 || cursor != 2 {
+		t.Fatalf("stats after contiguous ack + reopen: total=%d unread=%d cursor=%d", total, unread, cursor)
 	}
 }
 
@@ -110,43 +88,49 @@ func TestMentionsUser(t *testing.T) {
 	}
 }
 
-func TestConfigAllowsEvent(t *testing.T) {
-	devCh := IrvcChannel{ID: 54, Type: "text", Name: "dev"}
-	offCh := IrvcChannel{ID: 6, Type: "text", Name: "random"}
-	dmCh := IrvcChannel{ID: 55, Type: "dm", Name: "alice"}
+func TestConfigAllowsEventAndGlobs(t *testing.T) {
+	irvcDev := IrvcChannel{ID: 54, Type: "text", Name: "irvc-dev"}
+	gameDev := IrvcChannel{ID: 73, Type: "text", Name: "group-game-dev"}
+	general := IrvcChannel{ID: 1, Type: "text", Name: "general"}
+	dmCh := IrvcChannel{ID: 55, Type: "dm", Name: "sean"}
 
-	open := Config{}
-	if !open.allowsEvent("mention", offCh, "bob") || !open.allowsEvent("dm", dmCh, "bob") {
-		t.Fatal("nil allowlists should allow all")
+	closed := Config{}
+	if closed.allowsEvent("mention", general, "bob") || closed.allowsEvent("dm", dmCh, "bob") {
+		t.Fatal("unset allowlists must fail closed")
+	}
+
+	wildcard := Config{AllowedChannels: []string{"*"}, AllowedDMUsers: []string{"*"}}
+	if !wildcard.allowsEvent("mention", general, "bob") || !wildcard.allowsEvent("dm", dmCh, "bob") {
+		t.Fatal("wildcard * should allow all")
 	}
 
 	scoped := Config{
-		AllowedChannels: []string{"#dev"},
-		AllowedDMUsers:  []string{"alice"},
+		AllowedChannels: []string{"*-dev"},
+		AllowedDMUsers:  []string{"sean"},
 	}
-	if !scoped.allowsEvent("mention", devCh, "bob") {
-		t.Fatal("expected #dev mention allowed")
+	if !scoped.allowsEvent("mention", irvcDev, "bob") || !scoped.allowsEvent("mention", gameDev, "bob") {
+		t.Fatal("expected *-dev glob to match irvc-dev and group-game-dev")
 	}
-	if scoped.allowsEvent("mention", offCh, "alice") {
-		t.Fatal("expected #random mention denied")
+	if scoped.allowsEvent("mention", general, "sean") {
+		t.Fatal("expected #general denied by *-dev")
 	}
-	if !scoped.allowsEvent("dm", dmCh, "Alice") {
-		t.Fatal("expected alice DM allowed")
+	if !scoped.allowsEvent("dm", dmCh, "Sean") {
+		t.Fatal("expected sean DM allowed")
 	}
 	if scoped.allowsEvent("dm", dmCh, "bob") {
 		t.Fatal("expected bob DM denied")
 	}
 
 	none := Config{AllowedChannels: []string{}, AllowedDMUsers: []string{}}
-	if none.allowsEvent("mention", devCh, "alice") || none.allowsEvent("dm", dmCh, "alice") {
+	if none.allowsEvent("mention", irvcDev, "sean") || none.allowsEvent("dm", dmCh, "sean") {
 		t.Fatal("empty non-nil allowlists should deny all")
 	}
 
-	scoped.ChannelScopes = map[string]string{"#dev": "internal"}
-	if got := scoped.channelScope(devCh); got != "internal" {
-		t.Fatalf("expected override scope internal, got %q", got)
+	scoped.ChannelScopes = map[string]string{"#irvc-dev": "private"}
+	if got := scoped.channelScope(irvcDev); got != "private" {
+		t.Fatalf("expected override scope private, got %q", got)
 	}
-	if got := scoped.channelScope(offCh); got != "shared" {
+	if got := scoped.channelScope(gameDev); got != "shared" {
 		t.Fatalf("expected default text scope shared, got %q", got)
 	}
 	if got := scoped.channelScope(dmCh); got != "private" {

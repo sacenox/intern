@@ -33,6 +33,7 @@ type EventQueue struct {
 	cursorPath  string
 	events      []QueueEvent
 	seenMsgIDs  map[int64]bool
+	acked       map[int64]bool
 	cursor      int64
 	subscribers map[chan QueueEvent]struct{}
 }
@@ -45,6 +46,7 @@ func openEventQueue(stateDir string) (*EventQueue, error) {
 		eventsPath:  filepath.Join(stateDir, "events.jsonl"),
 		cursorPath:  filepath.Join(stateDir, "cursor"),
 		seenMsgIDs:  map[int64]bool{},
+		acked:       map[int64]bool{},
 		subscribers: map[chan QueueEvent]struct{}{},
 	}
 	if err := q.load(); err != nil {
@@ -151,14 +153,23 @@ func (q *EventQueue) Advance(seq int64) error {
 	if seq <= q.cursor {
 		return nil
 	}
+	q.acked[seq] = true
+	next := q.cursor
+	for q.acked[next+1] {
+		next++
+		delete(q.acked, next)
+	}
+	if next == q.cursor {
+		return nil
+	}
 	tmp := q.cursorPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(seq, 10)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(next, 10)+"\n"), 0o600); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, q.cursorPath); err != nil {
 		return err
 	}
-	q.cursor = seq
+	q.cursor = next
 	return nil
 }
 
@@ -167,7 +178,7 @@ func (q *EventQueue) BacklogAndSubscribe(channelFilter string) ([]QueueEvent, ch
 	defer q.mu.Unlock()
 	var backlog []QueueEvent
 	for _, ev := range q.events {
-		if ev.Seq > q.cursor && matchesChannel(ev, channelFilter) {
+		if ev.Seq > q.cursor && !q.acked[ev.Seq] && matchesChannel(ev, channelFilter) {
 			backlog = append(backlog, ev)
 		}
 	}
@@ -187,31 +198,11 @@ func (q *EventQueue) Stats() (total int, unread int, cursor int64) {
 	total = len(q.events)
 	cursor = q.cursor
 	for _, ev := range q.events {
-		if ev.Seq > q.cursor {
+		if ev.Seq > q.cursor && !q.acked[ev.Seq] {
 			unread++
 		}
 	}
 	return total, unread, cursor
-}
-
-func (q *EventQueue) Events() []QueueEvent {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	out := make([]QueueEvent, len(q.events))
-	copy(out, q.events)
-	return out
-}
-
-func (q *EventQueue) SubscribeAll() (chan QueueEvent, func()) {
-	q.mu.Lock()
-	ch := make(chan QueueEvent, 64)
-	q.subscribers[ch] = struct{}{}
-	q.mu.Unlock()
-	return ch, func() {
-		q.mu.Lock()
-		delete(q.subscribers, ch)
-		q.mu.Unlock()
-	}
 }
 
 func matchesChannel(ev QueueEvent, filter string) bool {
@@ -222,40 +213,4 @@ func matchesChannel(ev QueueEvent, filter string) bool {
 		return true
 	}
 	return strings.EqualFold(ev.ChannelName, strings.TrimPrefix(filter, "#"))
-}
-
-func formatWatchLine(ev QueueEvent) string {
-	body := quoteSingleLine(ev.Body, 200)
-	by := quoteSingleLine(ev.Author, 60)
-	chName := quoteSingleLine(ev.ChannelName, 60)
-	scope := ev.Scope
-	if scope == "" {
-		if ev.ChannelType == "dm" {
-			scope = "private"
-		} else {
-			scope = "shared"
-		}
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "EVENT %s #%d channel=%d(%s) scope=%s msg=%d",
-		ev.Kind, ev.Seq, ev.ChannelID, chName, scope, ev.MessageID)
-	if ev.ReplyToID > 0 {
-		fmt.Fprintf(&b, " reply_to=%d", ev.ReplyToID)
-	}
-	if ev.ThreadRootID > 0 {
-		fmt.Fprintf(&b, " thread=%d", ev.ThreadRootID)
-	}
-	fmt.Fprintf(&b, " by=%s %s", by, body)
-	return b.String()
-}
-
-func quoteSingleLine(raw string, maxChars int) string {
-	collapsed := strings.Join(strings.Fields(raw), " ")
-	runes := []rune(collapsed)
-	if len(runes) > maxChars {
-		collapsed = string(runes[:maxChars]) + "..."
-	}
-	collapsed = strings.ReplaceAll(collapsed, `\`, `\\`)
-	collapsed = strings.ReplaceAll(collapsed, `"`, `\"`)
-	return `"` + collapsed + `"`
 }

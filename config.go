@@ -10,33 +10,21 @@ import (
 	"strings"
 )
 
-type UserIdentity struct {
-	Name  string `json:"name"`
-	Email string `json:"email"`
-}
-
 type Config struct {
-	IrvcURL                     string                  `json:"irvc_url"`
-	ReposDir                    string                  `json:"repos_dir"`
-	SocketPath                  string                  `json:"socket_path"`
-	StateDir                    string                  `json:"state_dir"`
-	AllowedChannels             []string                `json:"allowed_channels,omitempty"`
-	AllowedDMUsers              []string                `json:"allowed_dm_users,omitempty"`
-	ChannelScopes               map[string]string       `json:"channel_scopes,omitempty"`
-	ApprovalChannel             string                  `json:"approval_channel,omitempty"`
-	ApprovalRouting             string                  `json:"approval_routing,omitempty"`
-	ApprovalUsers               []string                `json:"approval_users,omitempty"`
-	ApprovalAllowChannelMembers bool                    `json:"approval_allow_channel_members,omitempty"`
-	ApprovalAllow               []string                `json:"approval_allow,omitempty"`
-	ApprovalAsk                 []string                `json:"approval_ask,omitempty"`
-	ApprovalTimeoutSec          int                     `json:"approval_timeout_sec,omitempty"`
-	Users                       map[string]UserIdentity `json:"users,omitempty"`
-	EnforceGitTools             bool                    `json:"enforce_git_tools,omitempty"`
-	UIListen                    string                  `json:"ui_listen,omitempty"`
-	WatchContext                *bool                   `json:"watch_context,omitempty"`
-	ContextInitialLimit         int                     `json:"context_initial_limit,omitempty"`
-	ContextMaxMessages          int                     `json:"context_max_messages,omitempty"`
-	Token                       string                  `json:"-"`
+	IrvcURL             string            `json:"irvc_url"`
+	ReposDir            string            `json:"repos_dir"`
+	SocketPath          string            `json:"socket_path"`
+	StateDir            string            `json:"state_dir"`
+	AllowedChannels     []string          `json:"allowed_channels,omitempty"`
+	AllowedDMUsers      []string          `json:"allowed_dm_users,omitempty"`
+	ChannelScopes       map[string]string `json:"channel_scopes,omitempty"`
+	ContextInitialLimit int               `json:"context_initial_limit,omitempty"`
+	ContextMaxMessages  int               `json:"context_max_messages,omitempty"`
+	ACPCommand          []string          `json:"acp_command,omitempty"`
+	ACPModel            string            `json:"acp_model,omitempty"`
+	ACPMode             string            `json:"acp_mode,omitempty"`
+	SessionIdleTTLSec   int               `json:"session_idle_ttl_sec,omitempty"`
+	Token               string            `json:"-"`
 }
 
 func configDir() string {
@@ -103,38 +91,6 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v, ok := os.LookupEnv("INTERN_ALLOWED_DM_USERS"); ok {
 		cfg.AllowedDMUsers = splitCSV(v)
 	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_CHANNEL")); v != "" {
-		cfg.ApprovalChannel = v
-	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_ROUTING")); v != "" {
-		cfg.ApprovalRouting = strings.ToLower(v)
-	}
-	if v, ok := os.LookupEnv("INTERN_APPROVAL_USERS"); ok {
-		cfg.ApprovalUsers = splitCSV(v)
-	}
-	if v, ok := os.LookupEnv("INTERN_APPROVAL_ALLOW"); ok {
-		cfg.ApprovalAllow = splitCSV(v)
-	}
-	if v, ok := os.LookupEnv("INTERN_APPROVAL_ASK"); ok {
-		cfg.ApprovalAsk = splitCSV(v)
-	}
-	if v, ok := parseEnvBool("INTERN_APPROVAL_ALLOW_CHANNEL_MEMBERS"); ok {
-		cfg.ApprovalAllowChannelMembers = v
-	}
-	if v, ok := parseEnvBool("INTERN_ENFORCE_GIT_TOOLS"); ok {
-		cfg.EnforceGitTools = v
-	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_APPROVAL_TIMEOUT_SEC")); v != "" {
-		if n, err := strconv.Atoi(v); err == nil && n > 0 {
-			cfg.ApprovalTimeoutSec = n
-		}
-	}
-	if v := strings.TrimSpace(os.Getenv("INTERN_UI_LISTEN")); v != "" {
-		cfg.UIListen = v
-	}
-	if v, ok := parseEnvBool("INTERN_WATCH_CONTEXT"); ok {
-		cfg.WatchContext = &v
-	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_INITIAL_LIMIT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ContextInitialLimit = n
@@ -143,6 +99,20 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_MAX_MESSAGES")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ContextMaxMessages = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_COMMAND")); v != "" {
+		cfg.ACPCommand = strings.Fields(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODEL")); v != "" {
+		cfg.ACPModel = v
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODE")); v != "" {
+		cfg.ACPMode = v
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_SESSION_IDLE_TTL_SEC")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.SessionIdleTTLSec = n
 		}
 	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
@@ -159,8 +129,14 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if overrides.StateDir != "" {
 		cfg.StateDir = overrides.StateDir
 	}
-	if overrides.UIListen != "" {
-		cfg.UIListen = overrides.UIListen
+	if len(overrides.ACPCommand) > 0 {
+		cfg.ACPCommand = overrides.ACPCommand
+	}
+	if overrides.ACPModel != "" {
+		cfg.ACPModel = overrides.ACPModel
+	}
+	if overrides.ACPMode != "" {
+		cfg.ACPMode = overrides.ACPMode
 	}
 
 	cfg.IrvcURL = strings.TrimRight(strings.TrimSpace(cfg.IrvcURL), "/")
@@ -170,12 +146,14 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if cfg.StateDir == "" {
 		cfg.StateDir = defaultStateDir()
 	}
-	if cfg.ApprovalTimeoutSec <= 0 {
-		cfg.ApprovalTimeoutSec = 180
+	if len(cfg.ACPCommand) == 0 {
+		cfg.ACPCommand = []string{"agy", "acp"}
 	}
-	cfg.ApprovalRouting = strings.ToLower(strings.TrimSpace(cfg.ApprovalRouting))
-	if cfg.ApprovalRouting == "" {
-		cfg.ApprovalRouting = "active"
+	if strings.TrimSpace(cfg.ACPMode) == "" {
+		cfg.ACPMode = "auto"
+	}
+	if cfg.SessionIdleTTLSec <= 0 {
+		cfg.SessionIdleTTLSec = 3600
 	}
 	return cfg, nil
 }
@@ -190,40 +168,44 @@ func splitCSV(raw string) []string {
 	return out
 }
 
-func parseEnvBool(key string) (bool, bool) {
-	v, ok := os.LookupEnv(key)
-	if !ok {
-		return false, false
-	}
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true, true
-	case "0", "false", "no", "off":
-		return false, true
-	default:
-		return false, false
-	}
-}
-
 func (c Config) allowsEvent(kind string, ch IrvcChannel, author string) bool {
 	if kind == "dm" || ch.Type == "dm" {
-		if c.AllowedDMUsers == nil {
-			return true
+		if len(c.AllowedDMUsers) == 0 {
+			return false
 		}
+		target := author
+		if target == "" {
+			target = ch.Name
+		}
+		targetLower := strings.ToLower(target)
 		for _, u := range c.AllowedDMUsers {
-			if strings.EqualFold(u, author) {
+			trimmed := strings.TrimSpace(u)
+			if trimmed == "" {
+				continue
+			}
+			if trimmed == "*" || strings.EqualFold(trimmed, target) {
+				return true
+			}
+			if strings.Contains(trimmed, "*") && matchGlob(strings.ToLower(trimmed), targetLower) {
 				return true
 			}
 		}
 		return false
 	}
-	if c.AllowedChannels == nil {
-		return true
+	if len(c.AllowedChannels) == 0 {
+		return false
 	}
 	idStr := strconv.FormatInt(ch.ID, 10)
+	chLower := strings.ToLower(ch.Name)
 	for _, allowed := range c.AllowedChannels {
-		trimmed := strings.TrimPrefix(allowed, "#")
-		if trimmed == idStr || strings.EqualFold(trimmed, ch.Name) {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(allowed), "#")
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == "*" || trimmed == idStr || strings.EqualFold(trimmed, ch.Name) {
+			return true
+		}
+		if strings.Contains(trimmed, "*") && matchGlob(strings.ToLower(trimmed), chLower) {
 			return true
 		}
 	}
@@ -246,26 +228,6 @@ func (c Config) channelScope(ch IrvcChannel) string {
 	return "shared"
 }
 
-func (c Config) approvers() []string {
-	if c.ApprovalUsers != nil {
-		return c.ApprovalUsers
-	}
-	return c.AllowedDMUsers
-}
-
-func (c Config) canApprove(username string) bool {
-	list := c.approvers()
-	if list == nil {
-		return true
-	}
-	for _, u := range list {
-		if strings.EqualFold(u, username) {
-			return true
-		}
-	}
-	return false
-}
-
 func (c Config) allowsChannel(ch IrvcChannel) bool {
 	return c.allowsEvent("mention", ch, "")
 }
@@ -275,13 +237,6 @@ func (c Config) allowsChannelOrDM(ch IrvcChannel, author string) bool {
 		return c.allowsEvent("dm", ch, author)
 	}
 	return c.allowsChannel(ch)
-}
-
-func (c Config) watchContextEnabled() bool {
-	if c.WatchContext == nil {
-		return true
-	}
-	return *c.WatchContext
 }
 
 func (c Config) contextInitialLimit() int {
@@ -296,56 +251,6 @@ func (c Config) contextMaxMessages() int {
 		return c.ContextMaxMessages
 	}
 	return defaultContextMaxMessages
-}
-
-func (c Config) coAuthorFor(username string) string {
-	username = strings.TrimSpace(username)
-	if username == "" {
-		return ""
-	}
-	for k, u := range c.Users {
-		if strings.EqualFold(strings.TrimSpace(k), username) {
-			name := strings.TrimSpace(u.Name)
-			email := strings.TrimSpace(u.Email)
-			if name != "" && email != "" {
-				return fmt.Sprintf("%s <%s>", name, email)
-			}
-			return ""
-		}
-	}
-	return ""
-}
-
-func commandAutoAllowed(cmd string, allow, ask []string) bool {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return false
-	}
-	for _, pat := range ask {
-		if matchesCommandPattern(cmd, pat) {
-			return false
-		}
-	}
-	for _, pat := range allow {
-		if matchesCommandPattern(cmd, pat) {
-			return true
-		}
-	}
-	return false
-}
-
-func matchesCommandPattern(cmd, pattern string) bool {
-	pattern = strings.TrimSpace(pattern)
-	if pattern == "" {
-		return false
-	}
-	if pattern == "*" {
-		return true
-	}
-	if strings.Contains(pattern, "*") {
-		return matchGlob(pattern, cmd)
-	}
-	return cmd == pattern || strings.HasPrefix(cmd, pattern+" ")
 }
 
 func matchGlob(pattern, text string) bool {

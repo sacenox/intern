@@ -1,15 +1,21 @@
 # intern
 
-Headless chat bridge and MCP sidecar that lets any coding agent act as a generalist intern over `irvc`.
+`irvc` bridge and ACP runner for coding agents.
 
-`intern` does not run a coding agent or bill an LLM API. You run your own coding agent (Claude Code, Codex, Antigravity, OpenCode) in a terminal at your repos folder and point it at `intern`.
+`intern daemon` connects to `irvc` over WebSocket, drives a local `agy acp` process with per-thread sessions (`session/new` for new mentions/DMs, `session/resume` for thread follow-ups), attaches `intern mcp` directly to each session, and enforces chat behavior deterministically.
 
 ## Architecture
 
-- `intern daemon` holds `INTERN_IRVC_TOKEN`, stays connected to `irvc` over `/api/ws`, catches up unread DMs and direct `@intern` mentions on start and reconnect, tracks per-channel read cursors and active thread replies in `$XDG_STATE_HOME/intern/channels.json`, appends each event to `$XDG_STATE_HOME/intern/events.jsonl` and each trace to `$XDG_STATE_HOME/intern/traces.jsonl`, and serves a local Unix socket at `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
-- `intern watch` streams one `EVENT` line per incoming message followed by a `CONTEXT ... END CONTEXT` block whenever unread channel messages, active thread replies, an older thread root, or a truncated message body exist since the channel's last-seen cursor (`--once` drains any unread backlog as a batch or waits for the next event, then exits; `--no-context` omits context blocks). A cursor file (`$XDG_STATE_HOME/intern/cursor`) tracks event delivery so events arriving between `--once` runs are never dropped.
-- `intern mcp` runs a stdio MCP server over the daemon socket, and `intern catchup`, `reply`, `thread`, `react`, `history`, `upload`, `channels`, `read`, `typing`, `approve`, `active`, `commit`, `pr`, `hook`, `ui`, and `status` expose the same actions on the CLI. The coding agent never sees `INTERN_IRVC_TOKEN`.
-- `intern ui` serves a local read-only web view (default `127.0.0.1:7337`) that groups `traces.jsonl` under their triggering `events.jsonl` chat requests, promotes external side effects (GitHub PRs and issues, git pushes and commits, SSH commands, MCP calls, approvals, chat replies, and failures), and streams live updates over SSE when the daemon is running. It also works offline directly against `$XDG_STATE_HOME/intern`.
+- `intern daemon` holds `INTERN_IRVC_TOKEN` (never exposed to the agent), maintains per-channel read cursors (`channels.json`), a durable event queue (`events.jsonl`, `cursor`), and per-thread ACP session mappings (`sessions.json`) in `$XDG_STATE_HOME/intern`, and serves MCP over `$XDG_RUNTIME_DIR/intern.sock` (`0600`).
+- `intern mcp` runs the stdio MCP server attached automatically by `intern daemon` to each ACP session. Tools: `intern_reply`, `intern_upload`, `intern_react`, `intern_catchup`, `intern_history`, `intern_thread`, `intern_channels`, and `intern_status`.
+- `intern status` prints daemon connection state, queue counts, and active session count as JSON.
+
+## Deterministic behavior
+
+- **Pickup & context:** `intern daemon` immediately toggles `👍` on the triggering message, sends typing indicators while a turn runs, and injects unread `CONTEXT ... END CONTEXT` blocks directly into each ACP prompt.
+- **Threading & quoting:** Channel mentions always thread under the requesting message (and replies inside an existing thread stay locked to that thread). Top-level DMs reply inline by default (with optional `mode: "thread"`), and `reply_to` is computed against live channel state (omitted when the trigger is already the latest message, added when newer messages arrived after it).
+- **No silent drops:** If a turn finishes without calling `intern_reply`, `intern_upload`, or `intern_react`, `intern daemon` posts the final response through the deterministic reply path.
+- **Privacy & secret guardrails:** Outbound messages containing secrets are blocked everywhere; messages in `scope=shared` channels containing local machine paths or hostnames are rejected with an actionable error so the agent rewrites cleanly.
 
 ## Install
 
@@ -19,7 +25,7 @@ Requires Go 1.27 or newer. Zero third-party dependencies.
 make build
 ```
 
-## First steps
+## Setup
 
 1. Create a bot account on your `irvc` server:
 
@@ -31,80 +37,19 @@ make build
 
    ```json
    {
-     "irvc_url": "https://chat.example.com",
-     "repos_dir": "/home/you/repos",
-     "allowed_channels": ["dev"],
+     "irvc_url": "https://irvc.example.com",
+     "repos_dir": "/home/you/workbench",
+     "allowed_channels": ["*-dev"],
      "allowed_dm_users": ["alice"]
    }
    ```
 
-3. Start the daemon with the token in the environment:
+3. Run the daemon with the token in the environment:
 
    ```sh
    export INTERN_IRVC_TOKEN="irvc_..."
    ./intern daemon
    ```
-
-4. Register `./intern mcp` in your coding agent (or use the CLI commands directly), install [skills/intern/SKILL.md](skills/intern/SKILL.md), open your coding agent in your repos folder, and tell it to use the `intern` skill.
-
-## Agent lifecycle hooks
-
-`intern` includes three hook commands compatible with agent `hooks.json` (`PreToolUse`, `PostToolUse`, and `Stop`):
-
-- `intern hook pre-tool` gates unsandboxed `run_command` calls (`BypassSandbox: true`) by posting the command to the active channel or thread (falling back to your approval DM). React `👍` (or reply `y`) to approve, `👎` (or `n`) to deny, or let it time out to fall back to the local terminal prompt. When `enforce_git_tools` is enabled, it also denies raw `git commit` and `gh pr create` calls and directs the agent to `intern commit` and `intern pr` so `Co-Authored-By` trailers and PR footers are added deterministically.
-- `intern hook post-tool` reads the `PostToolUse` stdin payload, scrubs secret values, classifies external effects and links, and appends a trace entry to `$XDG_STATE_HOME/intern/traces.jsonl` linked to the active chat event.
-- `intern hook stop` checks `watchers` in `intern status` and asks the agent to re-arm `intern watch --once` if the daemon is connected with zero active watchers.
-
-## Observability and trace review
-
-- `intern daemon` appends structured trace entries to `$XDG_STATE_HOME/intern/traces.jsonl` (`0600`) for chat replies, uploads, reactions, approvals, `intern commit`, `intern pr`, MCP tool calls, `PreToolUse` denials, and `PostToolUse` hook records. Secrets (`INTERN_IRVC_TOKEN`, bearer tokens, GitHub PATs, and `TOKEN=` or `API_KEY=` assignments) are redacted before writing to disk.
-- Run `intern ui [--listen 127.0.0.1:7337]` to inspect tasks, promoted external effects, failures, and timelines in a browser, or set `ui_listen` in `config.json` to have `intern daemon` serve the UI automatically.
-
-## Deterministic commits and PRs
-
-- `intern active` prints the current active chat context (event sequence, channel, message ID, thread root, author, and resolved `coAuthor`) from the daemon.
-- `intern commit [--repo DIR] [--co-author "Name <email>"] [--no-co-author] [git commit args...]` looks up the active requester in `users` and appends `--trailer "Co-Authored-By: Name <email>"` automatically.
-- `intern pr [--repo-dir DIR] [gh pr create args...]` wraps `gh pr create` and appends a footer referencing the requesting user, channel or DM, thread, and message ID.
-
-Example `.agents/hooks.json`:
-
-```json
-{
-  "intern-bridge": {
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "intern hook pre-tool --timeout 180",
-            "timeout": 190
-          }
-        ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "intern hook post-tool",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "intern hook stop",
-        "timeout": 5
-      }
-    ]
-  }
-}
-```
 
 ## Configuration
 
@@ -115,23 +60,16 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 | `irvc_url` | `INTERN_IRVC_URL` | `--irvc-url` | Base URL of the `irvc` server |
 | `repos_dir` | `INTERN_REPOS_DIR` | `--repos-dir` | Root directory of repositories the intern works in |
 | `socket_path` | `INTERN_SOCKET` | `--socket` | Local Unix socket path (default `$XDG_RUNTIME_DIR/intern.sock`) |
-| `state_dir` | `INTERN_STATE_DIR` | `--state-dir` | Directory for `events.jsonl`, `traces.jsonl`, and `cursor` |
-| `ui_listen` | `INTERN_UI_LISTEN` | none | Optional HTTP listen address (such as `127.0.0.1:7337`) for `intern daemon` to serve the local observability UI |
-| `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | none | Optional list of allowed channel names or IDs (unset allows all, `[]` allows none) |
-| `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | none | Optional list of allowed DM usernames (unset allows all, `[]` allows none) |
-| `channel_scopes` | none | none | Optional map of channel ID or name to visibility scope (`private` or `shared`) |
-| `approval_routing` | `INTERN_APPROVAL_ROUTING` | none | Approval target routing: `active` (default, active channel/thread with DM fallback) or `dm` |
-| `approval_channel` | `INTERN_APPROVAL_CHANNEL` | none | Fallback DM username or channel ID for `intern approve` (defaults to first approver DM) |
-| `approval_users` | `INTERN_APPROVAL_USERS` | none | Usernames authorized to approve commands (defaults to `allowed_dm_users`) |
-| `approval_allow_channel_members` | `INTERN_APPROVAL_ALLOW_CHANNEL_MEMBERS` | none | Allow any non-bot member of an allowed shared channel to approve or deny commands posted in that channel |
-| `approval_allow` | `INTERN_APPROVAL_ALLOW` | none | Command prefixes or `*` globs auto-allowed by `intern hook pre-tool` without prompting in chat |
-| `approval_ask` | `INTERN_APPROVAL_ASK` | none | Command prefixes or `*` globs that always prompt in chat (overrides `approval_allow`) |
-| `approval_timeout_sec` | `INTERN_APPROVAL_TIMEOUT_SEC` | none | Default seconds to wait for chat approval (default `180`) |
-| `users` | none | none | Map of chat usernames to `{"name", "email"}` used by `intern commit` for `Co-Authored-By` trailers |
-| `enforce_git_tools` | `INTERN_ENFORCE_GIT_TOOLS` | none | When true, `intern hook pre-tool` denies raw `git commit` and `gh pr create` in favor of `intern commit` and `intern pr` |
-| `watch_context` | `INTERN_WATCH_CONTEXT` | `--no-context` | Attach unread channel and thread context blocks to `intern watch` events (default `true`) |
-| `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages loaded on a channel's first catch-up before a cursor exists (default `50`) |
-| `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up once a cursor exists (default `200`) |
+| `state_dir` | `INTERN_STATE_DIR` | `--state-dir` | State directory for queue, cursors, and ACP sessions |
+| `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | none | Allowed channel names, IDs, or `*` globs (such as `*-dev` or `*`); defaults to none (fail-closed) |
+| `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | none | Allowed DM usernames or `*` globs; defaults to none (fail-closed) |
+| `channel_scopes` | none | none | Map of channel ID or name to visibility scope (`private` or `shared`) |
+| `acp_command` | `INTERN_ACP_COMMAND` | `--acp-cmd` | ACP server command (default `agy acp`) |
+| `acp_model` | `INTERN_ACP_MODEL` | `--model` | Optional model ID for ACP sessions |
+| `acp_mode` | `INTERN_ACP_MODE` | `--mode` | ACP permission mode (default `auto`) |
+| `session_idle_ttl_sec` | `INTERN_SESSION_IDLE_TTL_SEC` | none | Seconds before idle ACP sessions are closed (default `3600`) |
+| `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages on a channel's first catch-up (default `50`) |
+| `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up (default `200`) |
 | none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only |
 
 ## Development
@@ -139,5 +77,4 @@ Precedence is `--flag`, then `$INTERN_*` environment variable, then `$XDG_CONFIG
 ```sh
 make check
 make build
-python3 scripts/verify.py
 ```

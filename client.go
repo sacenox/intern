@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -16,43 +15,35 @@ import (
 
 type DaemonClient struct {
 	socketPath string
-	source     string
+	sessionID  string
 	http       *http.Client
-	traceHTTP  *http.Client
-	streamHTTP *http.Client
 }
 
-func newDaemonClient(socketPath string) *DaemonClient {
+func newDaemonClient(socketPath, sessionID string) *DaemonClient {
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socketPath)
 	}
 	return &DaemonClient{
 		socketPath: socketPath,
+		sessionID:  sessionID,
 		http: &http.Client{
 			Transport: &http.Transport{DialContext: dial},
 			Timeout:   30 * time.Second,
 		},
-		traceHTTP: &http.Client{
-			Transport: &http.Transport{DialContext: dial},
-			Timeout:   1500 * time.Millisecond,
-		},
-		streamHTTP: &http.Client{
-			Transport: &http.Transport{DialContext: dial},
-		},
 	}
 }
 
-func (c *DaemonClient) withSource(src string) *DaemonClient {
-	if c == nil {
-		return nil
+func (c *DaemonClient) withSession(sessionID string) *DaemonClient {
+	if c == nil || sessionID == "" {
+		return c
 	}
 	cp := *c
-	cp.source = src
+	cp.sessionID = sessionID
 	return &cp
 }
 
-func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqBody any, out any) error {
+func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
 	var body io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
@@ -68,10 +59,10 @@ func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqB
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.source != "" {
-		req.Header.Set("X-Intern-Source", c.source)
+	if c.sessionID != "" {
+		req.Header.Set("X-Intern-Session-ID", c.sessionID)
 	}
-	resp, err := client.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		return fmt.Errorf("intern daemon at %s is not running: %w", c.socketPath, err)
 	}
@@ -92,20 +83,10 @@ func (c *DaemonClient) doJSONWith(client *http.Client, method, path string, reqB
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
-	return c.doJSONWith(c.http, method, path, reqBody, out)
-}
-
 func (c *DaemonClient) Status() (DaemonStatus, error) {
 	var st DaemonStatus
 	err := c.doJSON(http.MethodGet, "/status", nil, &st)
 	return st, err
-}
-
-func (c *DaemonClient) Active() (ActiveContext, error) {
-	var ctx ActiveContext
-	err := c.doJSON(http.MethodGet, "/active", nil, &ctx)
-	return ctx, err
 }
 
 func (c *DaemonClient) Channels() ([]IrvcChannel, error) {
@@ -116,7 +97,9 @@ func (c *DaemonClient) Channels() ([]IrvcChannel, error) {
 
 func (c *DaemonClient) History(channelID int64, limit int, before int64, since int64) ([]IrvcMessage, bool, error) {
 	q := url.Values{}
-	q.Set("channel", fmt.Sprintf("%d", channelID))
+	if channelID > 0 {
+		q.Set("channel", fmt.Sprintf("%d", channelID))
+	}
 	if limit > 0 {
 		q.Set("limit", fmt.Sprintf("%d", limit))
 	}
@@ -136,7 +119,9 @@ func (c *DaemonClient) History(channelID int64, limit int, before int64, since i
 
 func (c *DaemonClient) Catchup(channelID int64, sinceID int64, hasSince bool, limit int, peek bool) (CatchupResult, error) {
 	q := url.Values{}
-	q.Set("channel", fmt.Sprintf("%d", channelID))
+	if channelID > 0 {
+		q.Set("channel", fmt.Sprintf("%d", channelID))
+	}
 	if hasSince {
 		q.Set("since", fmt.Sprintf("%d", sinceID))
 	}
@@ -152,24 +137,27 @@ func (c *DaemonClient) Catchup(channelID int64, sinceID int64, hasSince bool, li
 }
 
 func (c *DaemonClient) Thread(messageID int64) (IrvcMessage, []IrvcMessage, error) {
+	q := url.Values{}
+	if messageID > 0 {
+		q.Set("message", fmt.Sprintf("%d", messageID))
+	}
 	var resp struct {
 		Root    IrvcMessage   `json:"root"`
 		Replies []IrvcMessage `json:"replies"`
 	}
-	err := c.doJSON(http.MethodGet, fmt.Sprintf("/thread?message=%d", messageID), nil, &resp)
+	err := c.doJSON(http.MethodGet, "/thread?"+q.Encode(), nil, &resp)
 	return resp.Root, resp.Replies, err
 }
 
-func (c *DaemonClient) Reply(channelID int64, body string, replyToID, threadRootID int64) (IrvcMessage, error) {
+func (c *DaemonClient) Reply(channelID int64, body, mode string) (IrvcMessage, error) {
 	payload := map[string]any{
-		"channelId": channelID,
-		"body":      body,
+		"body": body,
 	}
-	if replyToID > 0 {
-		payload["replyToId"] = replyToID
+	if channelID > 0 {
+		payload["channelId"] = channelID
 	}
-	if threadRootID > 0 {
-		payload["threadRootId"] = threadRootID
+	if mode != "" {
+		payload["mode"] = mode
 	}
 	var msg IrvcMessage
 	err := c.doJSON(http.MethodPost, "/reply", payload, &msg)
@@ -177,25 +165,27 @@ func (c *DaemonClient) Reply(channelID int64, body string, replyToID, threadRoot
 }
 
 func (c *DaemonClient) React(messageID int64, reaction string) (IrvcMessage, error) {
+	payload := map[string]any{
+		"reaction": reaction,
+	}
+	if messageID > 0 {
+		payload["messageId"] = messageID
+	}
 	var msg IrvcMessage
-	err := c.doJSON(http.MethodPost, "/react", map[string]any{
-		"messageId": messageID,
-		"reaction":  reaction,
-	}, &msg)
+	err := c.doJSON(http.MethodPost, "/react", payload, &msg)
 	return msg, err
 }
 
-func (c *DaemonClient) Upload(channelID int64, path, caption string, replyToID, threadRootID int64) (string, IrvcMessage, error) {
+func (c *DaemonClient) Upload(channelID int64, path, caption, mode string) (string, IrvcMessage, error) {
 	payload := map[string]any{
-		"channelId": channelID,
-		"path":      path,
-		"caption":   caption,
+		"path":    path,
+		"caption": caption,
 	}
-	if replyToID > 0 {
-		payload["replyToId"] = replyToID
+	if channelID > 0 {
+		payload["channelId"] = channelID
 	}
-	if threadRootID > 0 {
-		payload["threadRootId"] = threadRootID
+	if mode != "" {
+		payload["mode"] = mode
 	}
 	var resp struct {
 		URL     string      `json:"url"`
@@ -205,107 +195,18 @@ func (c *DaemonClient) Upload(channelID int64, path, caption string, replyToID, 
 	return resp.URL, resp.Message, err
 }
 
-func (c *DaemonClient) Approve(req ApprovalRequest) (ApprovalResult, error) {
-	var res ApprovalResult
-	err := c.doJSONWith(c.streamHTTP, http.MethodPost, "/approve", req, &res)
-	return res, err
-}
-
 func (c *DaemonClient) MarkRead(channelID int64) error {
-	return c.doJSON(http.MethodPost, "/read", map[string]any{"channelId": channelID}, nil)
+	payload := map[string]any{}
+	if channelID > 0 {
+		payload["channelId"] = channelID
+	}
+	return c.doJSON(http.MethodPost, "/read", payload, nil)
 }
 
 func (c *DaemonClient) Typing(channelID int64) error {
-	return c.doJSON(http.MethodPost, "/typing", map[string]any{"channelId": channelID}, nil)
-}
-
-func (c *DaemonClient) RecordTrace(entry TraceEntry) error {
-	if c == nil {
-		return nil
+	payload := map[string]any{}
+	if channelID > 0 {
+		payload["channelId"] = channelID
 	}
-	return c.doJSONWith(c.traceHTTP, http.MethodPost, "/traces", entry, nil)
-}
-
-func (c *DaemonClient) Traces(since int64, limit int) ([]QueueEvent, []TraceEntry, error) {
-	q := url.Values{}
-	if since > 0 {
-		q.Set("since", fmt.Sprintf("%d", since))
-	}
-	if limit > 0 {
-		q.Set("limit", fmt.Sprintf("%d", limit))
-	}
-	path := "/traces"
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	var resp struct {
-		Events []QueueEvent `json:"events"`
-		Traces []TraceEntry `json:"traces"`
-	}
-	err := c.doJSON(http.MethodGet, path, nil, &resp)
-	return resp.Events, resp.Traces, err
-}
-
-func (c *DaemonClient) StreamTraces(ctx context.Context) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://intern/traces/stream", nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.streamHTTP.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 400 {
-		resp.Body.Close()
-		return nil, fmt.Errorf("daemon trace stream returned %d", resp.StatusCode)
-	}
-	return resp, nil
-}
-
-func (c *DaemonClient) Watch(once bool, channel string, noContext bool, out io.Writer) error {
-	q := url.Values{}
-	if once {
-		q.Set("once", "1")
-	}
-	if channel != "" {
-		q.Set("channel", channel)
-	}
-	if noContext {
-		q.Set("context", "0")
-	}
-	path := "/watch"
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	resp, err := c.streamHTTP.Get("http://intern" + path)
-	if err != nil {
-		return fmt.Errorf("intern daemon at %s is not running: %w", c.socketPath, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("watch failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
-	}
-	sc := bufio.NewScanner(resp.Body)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	gotLine := false
-	for sc.Scan() {
-		gotLine = true
-		if _, err := fmt.Fprintln(out, sc.Text()); err != nil {
-			return err
-		}
-		if f, ok := out.(interface{ Sync() error }); ok {
-			_ = f.Sync()
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return err
-	}
-	if once {
-		if !gotLine {
-			return fmt.Errorf("intern daemon disconnected before delivering an event")
-		}
-		return nil
-	}
-	return fmt.Errorf("intern daemon disconnected")
+	return c.doJSON(http.MethodPost, "/typing", payload, nil)
 }
