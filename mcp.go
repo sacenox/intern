@@ -33,6 +33,11 @@ type mcpTool struct {
 	InputSchema any    `json:"inputSchema"`
 }
 
+var turnProperty = map[string]any{
+	"type":        "string",
+	"description": "The turn value copied verbatim from the latest EVENT header",
+}
+
 var mcpTools = []mcpTool{
 	{
 		Name:        "intern_reply",
@@ -40,6 +45,7 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"turn": turnProperty,
 				"body": map[string]any{"type": "string", "description": "Markdown message body"},
 				"mode": map[string]any{
 					"type":        "string",
@@ -48,7 +54,7 @@ var mcpTools = []mcpTool{
 				},
 				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
 			},
-			"required": []string{"body"},
+			"required": []string{"turn", "body"},
 		},
 	},
 	{
@@ -57,6 +63,7 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"turn":    turnProperty,
 				"path":    map[string]any{"type": "string", "description": "Absolute local file path"},
 				"caption": map[string]any{"type": "string", "description": "Optional text caption"},
 				"mode": map[string]any{
@@ -66,7 +73,7 @@ var mcpTools = []mcpTool{
 				},
 				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
 			},
-			"required": []string{"path"},
+			"required": []string{"turn", "path"},
 		},
 	},
 	{
@@ -75,10 +82,11 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"turn":       turnProperty,
 				"reaction":   map[string]any{"type": "string", "description": "Unicode emoji (such as 👍) or custom :name: emoji"},
 				"message_id": map[string]any{"type": "integer", "description": "Optional message id (defaults to the triggering message)"},
 			},
-			"required": []string{"reaction"},
+			"required": []string{"turn", "reaction"},
 		},
 	},
 	{
@@ -87,11 +95,13 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"turn":       turnProperty,
 				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
 				"since":      map[string]any{"type": "integer", "description": "Optional message id override instead of stored last-seen cursor"},
 				"limit":      map[string]any{"type": "integer", "description": "Optional max top-level messages to return (up to 500)"},
 				"peek":       map[string]any{"type": "boolean", "description": "If true, read without advancing the stored cursor"},
 			},
+			"required": []string{"turn"},
 		},
 	},
 	{
@@ -100,11 +110,13 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"turn":       turnProperty,
 				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
 				"limit":      map[string]any{"type": "integer", "description": "Number of recent messages (default 30, max 500)"},
 				"before":     map[string]any{"type": "integer", "description": "Optional message id cursor for older messages"},
 				"since":      map[string]any{"type": "integer", "description": "Optional message id floor to return only newer messages"},
 			},
+			"required": []string{"turn"},
 		},
 	},
 	{
@@ -113,8 +125,10 @@ var mcpTools = []mcpTool{
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
+				"turn":       turnProperty,
 				"message_id": map[string]any{"type": "integer", "description": "Optional root message id (defaults to the active thread or triggering message)"},
 			},
+			"required": []string{"turn"},
 		},
 	},
 	{
@@ -197,7 +211,6 @@ func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
 		var params struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments"`
-			Meta      map[string]any  `json:"_meta"`
 		}
 		if err := json.Unmarshal(req.Params, &params); err != nil {
 			return rpcResponse{
@@ -206,11 +219,7 @@ func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
 				Error:   &rpcError{Code: -32602, Message: "invalid params"},
 			}
 		}
-		callClient := client
-		if sid := rootConversationIDFromMeta(params.Meta); sid != "" {
-			callClient = client.withSession(sid)
-		}
-		text, isErr := callMCPTool(callClient, params.Name, params.Arguments)
+		text, isErr := callMCPTool(client, params.Name, params.Arguments)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -228,21 +237,24 @@ func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
 	}
 }
 
-func rootConversationIDFromMeta(meta map[string]any) string {
-	for _, key := range []string{"antigravity.google/root_conversation_id", "root_conversation_id"} {
-		if v, ok := meta[key].(string); ok {
-			if s := strings.TrimSpace(v); s != "" {
-				return s
-			}
-		}
+func deliveryResult(msg IrvcMessage) map[string]any {
+	return map[string]any{
+		"delivered": msg,
+		"note":      "Delivered to the chat. Do not send a message that only confirms this.",
 	}
-	return ""
 }
 
 func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (string, bool) {
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
 	}
+	var routing struct {
+		Turn string `json:"turn"`
+	}
+	if err := json.Unmarshal(rawArgs, &routing); err != nil {
+		return err.Error(), true
+	}
+	client = client.withTurn(routing.Turn)
 	var out any
 	var err error
 	switch name {
@@ -253,7 +265,9 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 			Mode      string `json:"mode"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
-			out, err = client.Reply(args.ChannelID, args.Body, args.Mode)
+			var msg IrvcMessage
+			msg, err = client.Reply(args.ChannelID, args.Body, args.Mode)
+			out = deliveryResult(msg)
 		}
 	case "intern_upload":
 		var args struct {
@@ -263,10 +277,9 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 			Mode      string `json:"mode"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
-			var u string
 			var msg IrvcMessage
-			u, msg, err = client.Upload(args.ChannelID, args.Path, args.Caption, args.Mode)
-			out = map[string]any{"url": u, "message": msg}
+			_, msg, err = client.Upload(args.ChannelID, args.Path, args.Caption, args.Mode)
+			out = deliveryResult(msg)
 		}
 	case "intern_react":
 		var args struct {

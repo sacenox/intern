@@ -13,20 +13,21 @@ import (
 	"time"
 )
 
+const turnHeader = "X-Intern-Turn"
+
 type DaemonClient struct {
 	socketPath string
-	sessionID  string
+	turn       string
 	http       *http.Client
 }
 
-func newDaemonClient(socketPath, sessionID string) *DaemonClient {
+func newDaemonClient(socketPath string) *DaemonClient {
 	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", socketPath)
 	}
 	return &DaemonClient{
 		socketPath: socketPath,
-		sessionID:  sessionID,
 		http: &http.Client{
 			Transport: &http.Transport{DialContext: dial},
 			Timeout:   30 * time.Second,
@@ -34,12 +35,9 @@ func newDaemonClient(socketPath, sessionID string) *DaemonClient {
 	}
 }
 
-func (c *DaemonClient) withSession(sessionID string) *DaemonClient {
-	if c == nil || sessionID == "" {
-		return c
-	}
+func (c *DaemonClient) withTurn(turn string) *DaemonClient {
 	cp := *c
-	cp.sessionID = sessionID
+	cp.turn = turn
 	return &cp
 }
 
@@ -59,8 +57,8 @@ func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.sessionID != "" {
-		req.Header.Set("X-Intern-Session-ID", c.sessionID)
+	if c.turn != "" {
+		req.Header.Set(turnHeader, c.turn)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -193,20 +191,4 @@ func (c *DaemonClient) Upload(channelID int64, path, caption, mode string) (stri
 	}
 	err := c.doJSON(http.MethodPost, "/upload", payload, &resp)
 	return resp.URL, resp.Message, err
-}
-
-func (c *DaemonClient) MarkRead(channelID int64) error {
-	payload := map[string]any{}
-	if channelID > 0 {
-		payload["channelId"] = channelID
-	}
-	return c.doJSON(http.MethodPost, "/read", payload, nil)
-}
-
-func (c *DaemonClient) Typing(channelID int64) error {
-	payload := map[string]any{}
-	if channelID > 0 {
-		payload["channelId"] = channelID
-	}
-	return c.doJSON(http.MethodPost, "/typing", payload, nil)
 }

@@ -23,7 +23,7 @@ type replyTarget struct {
 	StartedWork  bool
 }
 
-func resolveReplyTarget(ev QueueEvent, workThreadStarted bool, mode string, latestMsgID int64, isUpload bool) (replyTarget, error) {
+func resolveReplyTarget(ev QueueEvent, workThreadStarted bool, mode string, latestMsgID int64) (replyTarget, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode != "" && mode != "direct" && mode != "thread" {
 		return replyTarget{}, fmt.Errorf("invalid mode %q: use \"direct\" or \"thread\"", mode)

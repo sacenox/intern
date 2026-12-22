@@ -15,7 +15,7 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon [--acp-cmd CMD] [--model MODEL] [--mode MODE]  connect to irvc, drive agy acp, and serve MCP over Unix socket
+  daemon [--acp-cmd CMD] [--model MODEL] [--mode MODE]  connect to irvc, drive an ACP agent, and serve MCP over Unix socket
   mcp                                                   run the stdio MCP server
   status                                                print daemon status as JSON
 
@@ -97,14 +97,14 @@ func runCLI(args []string) error {
 		if err != nil {
 			return err
 		}
-		client := newDaemonClient(cfg.SocketPath, "")
+		client := newDaemonClient(cfg.SocketPath)
 		return runMCP(client, os.Stdin, os.Stdout)
 	case "status":
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {
 			return err
 		}
-		client := newDaemonClient(cfg.SocketPath, "")
+		client := newDaemonClient(cfg.SocketPath)
 		st, err := client.Status()
 		if err != nil {
 			return err

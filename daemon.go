@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -104,8 +105,6 @@ func runDaemon(cfg Config, configPath string) error {
 	mux.HandleFunc("POST /reply", d.handleReply)
 	mux.HandleFunc("POST /react", d.handleReact)
 	mux.HandleFunc("POST /upload", d.handleUpload)
-	mux.HandleFunc("POST /read", d.handleRead)
-	mux.HandleFunc("POST /typing", d.handleTyping)
 
 	srv := &http.Server{Handler: mux}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -179,9 +178,13 @@ func (d *Daemon) connectLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		started := time.Now()
 		err := d.runOnce(ctx)
 		if ctx.Err() != nil {
 			return
+		}
+		if time.Since(started) > time.Minute {
+			backoff = time.Second
 		}
 		if err != nil {
 			d.setConnected(false, err.Error(), nil)
@@ -444,12 +447,12 @@ func (d *Daemon) allowedTargetChannel(channelID int64) error {
 	return nil
 }
 
-func (d *Daemon) turnFromRequest(r *http.Request) *activeTurn {
-	if d.acp == nil {
-		return nil
+func (d *Daemon) turnFromRequest(r *http.Request) (*activeTurn, error) {
+	id := strings.TrimSpace(r.Header.Get(turnHeader))
+	if turn := d.acp.activeTurnForThread(id); turn != nil {
+		return turn, nil
 	}
-	sid := strings.TrimSpace(r.Header.Get("X-Intern-Session-ID"))
-	return d.acp.activeTurnForSession(sid)
+	return nil, fmt.Errorf("turn %q is not active: pass the turn value from the latest EVENT header", id)
 }
 
 func (d *Daemon) checkContent(channelID int64, body string) error {
@@ -462,12 +465,15 @@ func (d *Daemon) checkContent(channelID int64, body string) error {
 }
 
 func (d *Daemon) postTurnReply(turn *activeTurn, body, mode string) (IrvcMessage, error) {
+	if msg, ok := turn.alreadyPosted(body); ok {
+		return msg, nil
+	}
 	ev, workStarted := turn.snapshot()
 	if err := d.checkContent(ev.ChannelID, body); err != nil {
 		return IrvcMessage{}, err
 	}
 	latestID := d.latestChannelMessageID(ev.ChannelID)
-	target, err := resolveReplyTarget(ev, workStarted, mode, latestID, false)
+	target, err := resolveReplyTarget(ev, workStarted, mode, latestID)
 	if err != nil {
 		return IrvcMessage{}, err
 	}
@@ -475,12 +481,47 @@ func (d *Daemon) postTurnReply(turn *activeTurn, body, mode string) (IrvcMessage
 	if err != nil {
 		return IrvcMessage{}, err
 	}
-	_ = d.irvc.MarkRead(target.ChannelID)
-	if d.channelState != nil && msg.ID > 0 {
-		_ = d.channelState.MarkSeen(target.ChannelID, msg.ID, msg.CreatedAt)
-	}
+	d.recordPosted(msg)
 	turn.markReplied(target.StartedWork)
+	turn.notePosted(body, msg)
 	return msg, nil
+}
+
+func (d *Daemon) recordPosted(msg IrvcMessage) {
+	if err := d.irvc.MarkRead(msg.ChannelID); err != nil {
+		d.logger.Printf("mark channel %d read failed: %v", msg.ChannelID, err)
+	}
+	if err := d.channelState.MarkSeen(msg.ChannelID, msg.ID, msg.CreatedAt); err != nil {
+		d.logger.Printf("channel state error: %v", err)
+	}
+}
+
+func (d *Daemon) postFailureNotice(turn *activeTurn, cause error) error {
+	body := fmt.Sprintf("I could not finish this request: %v", cause)
+	var fromAgent agentError
+	exposesAgent := errors.As(cause, &fromAgent) && d.channelScopeByID(turn.event.ChannelID) == "shared"
+	if exposesAgent || d.checkContent(turn.event.ChannelID, body) != nil {
+		body = "I could not finish this request: the agent reported an error. Details are in the intern daemon log."
+	}
+	_, err := d.postTurnReply(turn, body, "")
+	return err
+}
+
+const pickupReaction = "👍"
+
+func (d *Daemon) ensureReaction(messageID int64, reaction string) (msg IrvcMessage, existed bool, err error) {
+	msg, err = d.irvc.ToggleReaction(messageID, reaction)
+	if err != nil {
+		return IrvcMessage{}, false, err
+	}
+	d.mu.RLock()
+	self := d.self.Username
+	d.mu.RUnlock()
+	if slices.Contains(msg.Reactions[reaction], self) {
+		return msg, false, nil
+	}
+	msg, err = d.irvc.ToggleReaction(messageID, reaction)
+	return msg, true, err
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -529,19 +570,14 @@ func (d *Daemon) handleChannels(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (d *Daemon) resolveChannelParam(r *http.Request, explicit int64) (int64, error) {
-	if explicit > 0 {
-		if err := d.allowedTargetChannel(explicit); err != nil {
-			return 0, err
-		}
-		return explicit, nil
+	turn, err := d.turnFromRequest(r)
+	if err != nil {
+		return 0, err
 	}
-	if turn := d.turnFromRequest(r); turn != nil {
-		ev, _ := turn.snapshot()
-		if ev.ChannelID > 0 {
-			return ev.ChannelID, nil
-		}
+	if explicit <= 0 {
+		return turn.event.ChannelID, nil
 	}
-	return 0, errors.New("channel_id is required when no active chat turn exists")
+	return explicit, d.allowedTargetChannel(explicit)
 }
 
 func (d *Daemon) handleHistory(w http.ResponseWriter, r *http.Request) {
@@ -615,24 +651,25 @@ func (d *Daemon) handleCatchup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleThread(w http.ResponseWriter, r *http.Request) {
+	turn, err := d.turnFromRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	msgID, _ := strconv.ParseInt(r.URL.Query().Get("message"), 10, 64)
 	if msgID <= 0 {
-		if turn := d.turnFromRequest(r); turn != nil {
-			ev, _ := turn.snapshot()
-			if ev.ThreadRootID > 0 {
-				msgID = ev.ThreadRootID
-			} else {
-				msgID = ev.MessageID
-			}
-		}
+		msgID = turn.event.ThreadRootID
 	}
 	if msgID <= 0 {
-		writeErr(w, http.StatusBadRequest, errors.New("message_id is required"))
-		return
+		msgID = turn.event.MessageID
 	}
 	root, replies, err := d.irvc.Thread(msgID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
+		return
+	}
+	if err := d.allowedTargetChannel(root.ChannelID); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"root": root, "replies": replies})
@@ -649,18 +686,19 @@ func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	turn := d.turnFromRequest(r)
-	if turn != nil {
-		ev, _ := turn.snapshot()
-		if req.ChannelID == 0 || req.ChannelID == ev.ChannelID {
-			msg, err := d.postTurnReply(turn, req.Body, req.Mode)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-			writeJSON(w, http.StatusOK, msg)
+	turn, err := d.turnFromRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if req.ChannelID == 0 || req.ChannelID == turn.event.ChannelID {
+		msg, err := d.postTurnReply(turn, req.Body, req.Mode)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
+		writeJSON(w, http.StatusOK, msg)
+		return
 	}
 
 	chID, err := d.resolveChannelParam(r, req.ChannelID)
@@ -677,10 +715,7 @@ func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	_ = d.irvc.MarkRead(chID)
-	if d.channelState != nil && msg.ID > 0 {
-		_ = d.channelState.MarkSeen(chID, msg.ID, msg.CreatedAt)
-	}
+	d.recordPosted(msg)
 	writeJSON(w, http.StatusOK, msg)
 }
 
@@ -698,24 +733,26 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	turn := d.turnFromRequest(r)
-	msgID := req.MessageID
-	if msgID <= 0 && turn != nil {
-		ev, _ := turn.snapshot()
-		msgID = ev.MessageID
-	}
-	if msgID <= 0 {
-		writeErr(w, http.StatusBadRequest, errors.New("message_id is required"))
+	turn, err := d.turnFromRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	msg, err := d.irvc.ToggleReaction(msgID, reaction)
+	msgID := req.MessageID
+	if msgID <= 0 {
+		msgID = turn.event.MessageID
+	}
+	var msg IrvcMessage
+	if msgID == turn.event.MessageID && reaction == pickupReaction {
+		msg, _, err = d.ensureReaction(msgID, reaction)
+	} else {
+		msg, err = d.irvc.ToggleReaction(msgID, reaction)
+	}
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	if turn != nil {
-		turn.markReacted()
-	}
+	turn.markReacted()
 	writeJSON(w, http.StatusOK, msg)
 }
 
@@ -731,35 +768,28 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	turn := d.turnFromRequest(r)
-	var target replyTarget
-	if turn != nil {
-		ev, workStarted := turn.snapshot()
-		if req.ChannelID == 0 || req.ChannelID == ev.ChannelID {
-			if err := d.checkContent(ev.ChannelID, req.Caption); err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-			latestID := d.latestChannelMessageID(ev.ChannelID)
-			var err error
-			target, err = resolveReplyTarget(ev, workStarted, req.Mode, latestID, true)
-			if err != nil {
-				writeErr(w, http.StatusBadRequest, err)
-				return
-			}
-		}
+	turn, err := d.turnFromRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
 	}
-	if target.ChannelID == 0 {
-		chID, err := d.resolveChannelParam(r, req.ChannelID)
+	chID, err := d.resolveChannelParam(r, req.ChannelID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if err := d.checkContent(chID, req.Caption); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	ev, workStarted := turn.snapshot()
+	target := replyTarget{ChannelID: chID}
+	if chID == ev.ChannelID {
+		target, err = resolveReplyTarget(ev, workStarted, req.Mode, d.latestChannelMessageID(chID))
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err)
 			return
 		}
-		if err := d.checkContent(chID, req.Caption); err != nil {
-			writeErr(w, http.StatusBadRequest, err)
-			return
-		}
-		target.ChannelID = chID
 	}
 
 	mediaURL, err := d.irvc.Upload(req.Path)
@@ -776,66 +806,9 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
-	_ = d.irvc.MarkRead(target.ChannelID)
-	if d.channelState != nil && msg.ID > 0 {
-		_ = d.channelState.MarkSeen(target.ChannelID, msg.ID, msg.CreatedAt)
-	}
-	if turn != nil {
-		ev, _ := turn.snapshot()
-		if target.ChannelID == ev.ChannelID {
-			turn.markReplied(target.StartedWork)
-		}
+	d.recordPosted(msg)
+	if chID == ev.ChannelID {
+		turn.markReplied(target.StartedWork)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"url": mediaURL, "message": msg})
-}
-
-func (d *Daemon) handleRead(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ChannelID int64 `json:"channelId,omitempty"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	chID, err := d.resolveChannelParam(r, req.ChannelID)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if err := d.irvc.MarkRead(chID); err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	if d.channelState != nil {
-		var latestID, latestAt int64
-		if msgs, _, err := d.irvc.Messages(chID, 0); err == nil && len(msgs) > 0 {
-			latest := msgs[len(msgs)-1]
-			latestID = latest.ID
-			latestAt = latest.CreatedAt
-		}
-		cur := d.channelState.Get(chID)
-		for _, activeID := range cur.ActiveThreads {
-			if activeID > latestID {
-				latestID = activeID
-			}
-		}
-		if latestID > 0 {
-			_ = d.channelState.MarkSeen(chID, latestID, latestAt)
-		}
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (d *Daemon) handleTyping(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ChannelID int64 `json:"channelId,omitempty"`
-	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-	chID, err := d.resolveChannelParam(r, req.ChannelID)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
-	if err := d.sendTyping(chID); err != nil {
-		writeErr(w, http.StatusBadGateway, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

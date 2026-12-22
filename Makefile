@@ -1,4 +1,4 @@
-.PHONY: build check test fmt
+.PHONY: build check test fmt verify
 
 build:
 	go build -trimpath -ldflags="-s -w" -o intern .
@@ -13,3 +13,6 @@ test:
 
 fmt:
 	gofmt -w .
+
+verify:
+	python3 scripts/verify.py $(ARGS)

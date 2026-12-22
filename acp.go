@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,13 +20,20 @@ import (
 	"time"
 )
 
-const internSystemPrompt = `You are intern, a generalist coding assistant connected to irvc chat via intern_* MCP tools.
+const internInstructions = `You are intern, a generalist coding assistant connected to irvc chat through the tools of the "intern" MCP server (intern_reply, intern_upload, intern_react, intern_catchup, intern_history, intern_thread, intern_channels, intern_status). Your client may prefix these names or expose them through a tool search or code execution wrapper.
+
+Turn routing:
+- Every EVENT header carries turn=<id>. Pass that exact value as the "turn" argument of every intern tool call that accepts it. It routes the call to the conversation that asked.
 
 Tool behavior enforced by intern:
 - Receipt acknowledgement (👍 reaction), typing indicators, channel threading, DM reply quoting, read cursors, and shared-channel privacy checks are enforced automatically by intern.
-- Reply with intern_reply(body). In channels, replies automatically post in a thread on the requesting message (or stay in the existing thread). In DMs, replies post inline by default (pass mode="thread" to open a work thread).
-- Upload screenshots or recordings with intern_upload(path, caption).
-- Toggle extra reactions with intern_react(reaction) using Unicode emoji (👍, 👎, ❤️, 😂) or :custom: names.
+- Reply with intern_reply(turn, body). In channels, replies automatically post in a thread on the requesting message (or stay in the existing thread). In DMs, replies post inline by default (pass mode="thread" to open a work thread).
+- If you finish without replying, uploading, or reacting, intern posts your final message for you.
+- Upload screenshots or recordings with intern_upload(turn, path, caption). The caption is the reply.
+- Everyone in the chat sees each post as soon as the tool returns. Never send another message that only confirms you replied, uploaded, or ran something.
+- Nobody can answer interactive prompts. Ask questions with intern_reply and end the turn; the answer arrives as a new EVENT.
+- Answer only the EVENT message. CONTEXT is background, and other requests in it are handled in their own turns.
+- Toggle extra reactions with intern_react(turn, reaction) using Unicode emoji (👍, 👎, ❤️, 😂) or :custom: names.
 - Read extra history with intern_catchup, intern_history, intern_thread, and intern_channels when needed.
 
 Style:
@@ -33,6 +41,11 @@ Style:
 - Group status updates by theme, report deltas only, and omit commit hashes, file paths, and internal symbols unless asked.
 - In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details.
 - Never print or ask for INTERN_IRVC_TOKEN.`
+
+const (
+	acpSetupTimeout  = 60 * time.Second
+	acpCancelTimeout = 3 * time.Second
+)
 
 type acpMessage struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -45,27 +58,33 @@ type acpMessage struct {
 
 type acpOption struct {
 	OptionID string `json:"optionId"`
-	ID       string `json:"id"`
-	Name     string `json:"name"`
 	Kind     string `json:"kind"`
 }
 
-func (o acpOption) resolvedID() string {
-	if o.OptionID != "" {
-		return o.OptionID
-	}
-	return o.ID
+type acpToolCall struct {
+	Name  string `json:"name"`
+	Title string `json:"title"`
+	Kind  string `json:"kind"`
 }
 
-type acpToolCall struct {
-	ToolCallID string          `json:"toolCallId"`
-	Name       string          `json:"name"`
-	Title      string          `json:"title"`
-	Kind       string          `json:"kind"`
-	Status     string          `json:"status"`
-	Args       map[string]any  `json:"args"`
-	RawInput   json.RawMessage `json:"rawInput"`
-	RawOutput  json.RawMessage `json:"rawOutput"`
+type acpCapabilities struct {
+	LoadSession         bool `json:"loadSession"`
+	SessionCapabilities struct {
+		Resume *struct{} `json:"resume"`
+		Close  *struct{} `json:"close"`
+	} `json:"sessionCapabilities"`
+}
+
+type acpSessionState struct {
+	SessionID string `json:"sessionId"`
+	Modes     *struct {
+		CurrentModeID string `json:"currentModeId"`
+	} `json:"modes"`
+	ConfigOptions []struct {
+		ID           string `json:"id"`
+		Category     string `json:"category"`
+		CurrentValue any    `json:"currentValue"`
+	} `json:"configOptions"`
 }
 
 type acpPermissionParams struct {
@@ -88,6 +107,15 @@ type acpPromptResult struct {
 	} `json:"usage"`
 }
 
+type agentError struct {
+	method string
+	rpcError
+}
+
+func (e agentError) Error() string {
+	return fmt.Sprintf("acp %s error %d: %s", e.method, e.Code, e.Message)
+}
+
 type acpConn struct {
 	cmd       *exec.Cmd
 	stdin     io.WriteCloser
@@ -100,10 +128,10 @@ type acpConn struct {
 	logger    *log.Logger
 	onRequest func(acpMessage)
 	onNotify  func(acpMessage)
+	caps      acpCapabilities
 }
 
 func startACPConn(
-	ctx context.Context,
 	command []string,
 	cwd string,
 	logger *log.Logger,
@@ -113,7 +141,7 @@ func startACPConn(
 	if len(command) == 0 {
 		return nil, errors.New("acp command is empty")
 	}
-	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithout(os.Environ(), "INTERN_IRVC_TOKEN")
 	stdin, err := cmd.StdinPipe()
@@ -167,15 +195,22 @@ func (c *acpConn) readLoop(r io.Reader) {
 		c.pendingMu.Unlock()
 		close(c.done)
 	}()
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
+	br := bufio.NewReader(r)
+	for {
+		raw, err := br.ReadBytes('\n')
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				c.readErr = err
+			}
+			return
+		}
+		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
 			continue
 		}
 		var msg acpMessage
 		if err := json.Unmarshal(line, &msg); err != nil {
+			c.logger.Printf("acp sent invalid JSON: %v", err)
 			continue
 		}
 		hasID := len(bytes.TrimSpace(msg.ID)) > 0 && string(bytes.TrimSpace(msg.ID)) != "null"
@@ -201,9 +236,6 @@ func (c *acpConn) readLoop(r io.Reader) {
 				ch <- msg
 			}
 		}
-	}
-	if err := sc.Err(); err != nil {
-		c.readErr = err
 	}
 }
 
@@ -270,7 +302,7 @@ func (c *acpConn) call(ctx context.Context, method string, params any) (json.Raw
 			return nil, fmt.Errorf("acp process closed during %s", method)
 		}
 		if resp.Error != nil {
-			return nil, fmt.Errorf("acp %s error %d: %s", method, resp.Error.Code, resp.Error.Message)
+			return nil, agentError{method: method, rpcError: *resp.Error}
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
@@ -279,6 +311,14 @@ func (c *acpConn) call(ctx context.Context, method string, params any) (json.Raw
 		c.pendingMu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+func (c *acpConn) notify(method string, params any) error {
+	return c.writeJSON(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	})
 }
 
 func (c *acpConn) replyResult(id json.RawMessage, result any) error {
@@ -299,17 +339,15 @@ func (c *acpConn) replyError(id json.RawMessage, code int, message string) error
 
 func (c *acpConn) close() {
 	_ = c.stdin.Close()
-	if c.cmd.Process != nil {
-		_ = c.cmd.Process.Signal(syscall.SIGTERM)
-	}
-	select {
-	case <-c.done:
-	case <-time.After(2 * time.Second):
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
+	for _, sig := range []os.Signal{syscall.SIGTERM, syscall.SIGKILL} {
+		select {
+		case <-c.done:
+			return
+		case <-time.After(2 * time.Second):
+			_ = c.cmd.Process.Signal(sig)
 		}
-		<-c.done
 	}
+	<-c.done
 }
 
 func (c *acpConn) alive() bool {
@@ -420,11 +458,57 @@ type activeTurn struct {
 	reacted           bool
 	workThreadStarted bool
 	textBuf           strings.Builder
+	textMessageID     string
+	textEnded         bool
+	deniedTool        string
+	posted            map[string]IrvcMessage
 }
 
-func (t *activeTurn) appendText(chunk string) {
+func (t *activeTurn) appendText(messageID, chunk string) {
 	t.mu.Lock()
+	if t.textEnded || messageID != t.textMessageID {
+		t.textBuf.Reset()
+		t.textEnded = false
+		t.textMessageID = messageID
+	}
 	t.textBuf.WriteString(chunk)
+	t.mu.Unlock()
+}
+
+func (t *activeTurn) alreadyPosted(body string) (IrvcMessage, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	msg, ok := t.posted[strings.TrimSpace(body)]
+	return msg, ok
+}
+
+func (t *activeTurn) notePosted(body string, msg IrvcMessage) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.posted == nil {
+		t.posted = map[string]IrvcMessage{}
+	}
+	t.posted[strings.TrimSpace(body)] = msg
+}
+
+func (t *activeTurn) markDenied(tool string) {
+	t.mu.Lock()
+	t.deniedTool = tool
+	t.mu.Unlock()
+}
+
+func (t *activeTurn) stopError(stopReason string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.deniedTool != "" {
+		return fmt.Errorf("the agent asked for permission to use %s, which intern denies; allow it in the agent's own configuration", t.deniedTool)
+	}
+	return fmt.Errorf("the agent stopped (%s) without a reply", stopReason)
+}
+
+func (t *activeTurn) endText() {
+	t.mu.Lock()
+	t.textEnded = true
 	t.mu.Unlock()
 }
 
@@ -473,10 +557,11 @@ type acpManager struct {
 	conn   *acpConn
 	loaded map[string]bool
 
+	workers      sync.WaitGroup
 	turnsMu      sync.RWMutex
 	byThreadKey  map[string]*activeTurn
 	bySessionID  map[string]*activeTurn
-	threadQueues map[string]chan QueueEvent
+	threadQueues map[string][]QueueEvent
 }
 
 func newACPManager(d *Daemon, configPath string) (*acpManager, error) {
@@ -505,7 +590,7 @@ func newACPManager(d *Daemon, configPath string) (*acpManager, error) {
 		loaded:       map[string]bool{},
 		byThreadKey:  map[string]*activeTurn{},
 		bySessionID:  map[string]*activeTurn{},
-		threadQueues: map[string]chan QueueEvent{},
+		threadQueues: map[string][]QueueEvent{},
 	}, nil
 }
 
@@ -534,14 +619,24 @@ func (m *acpManager) start(ctx context.Context) {
 }
 
 func (m *acpManager) close() {
+	workersDone := make(chan struct{})
+	go func() {
+		m.workers.Wait()
+		close(workersDone)
+	}()
+	select {
+	case <-workersDone:
+	case <-time.After(acpCancelTimeout):
+	}
 	m.connMu.Lock()
 	conn := m.conn
 	m.conn = nil
 	m.loaded = map[string]bool{}
 	m.connMu.Unlock()
-	if conn != nil {
-		conn.close()
+	if conn == nil {
+		return
 	}
+	conn.close()
 }
 
 func (m *acpManager) dispatchLoop(ctx context.Context) {
@@ -566,29 +661,38 @@ func (m *acpManager) dispatchLoop(ctx context.Context) {
 func (m *acpManager) enqueueToThread(ctx context.Context, ev QueueEvent) {
 	key := threadKeyForEvent(ev)
 	m.turnsMu.Lock()
-	q, ok := m.threadQueues[key]
-	if !ok {
-		q = make(chan QueueEvent, 32)
-		m.threadQueues[key] = q
-		go m.threadWorker(ctx, key, q)
-	}
-	m.turnsMu.Unlock()
-	select {
-	case q <- ev:
-	case <-ctx.Done():
+	defer m.turnsMu.Unlock()
+	pending, running := m.threadQueues[key]
+	m.threadQueues[key] = append(pending, ev)
+	if !running {
+		m.workers.Go(func() { m.threadWorker(ctx, key) })
 	}
 }
 
-func (m *acpManager) threadWorker(ctx context.Context, key string, q chan QueueEvent) {
+func (m *acpManager) nextThreadEvent(key string) (QueueEvent, bool) {
+	m.turnsMu.Lock()
+	defer m.turnsMu.Unlock()
+	pending := m.threadQueues[key]
+	if len(pending) == 0 {
+		delete(m.threadQueues, key)
+		return QueueEvent{}, false
+	}
+	m.threadQueues[key] = pending[1:]
+	return pending[0], true
+}
+
+func (m *acpManager) threadWorker(ctx context.Context, key string) {
 	for {
-		select {
-		case <-ctx.Done():
+		ev, ok := m.nextThreadEvent(key)
+		if !ok {
 			return
-		case ev := <-q:
-			if err := m.handleEvent(ctx, key, ev); err != nil && ctx.Err() == nil {
-				m.daemon.logger.Printf("acp turn failed (%s seq=%d): %v", key, ev.Seq, err)
-			}
-			_ = m.daemon.queue.Advance(ev.Seq)
+		}
+		m.handleEvent(ctx, key, ev)
+		if ctx.Err() != nil {
+			return
+		}
+		if err := m.daemon.queue.Advance(ev.Seq); err != nil {
+			m.daemon.logger.Printf("ack event #%d failed: %v", ev.Seq, err)
 		}
 	}
 }
@@ -614,7 +718,7 @@ func (m *acpManager) evictIdleSessions(ctx context.Context) {
 			continue
 		}
 		m.turnsMu.RLock()
-		_, busy := m.byThreadKey[key]
+		_, busy := m.threadQueues[key]
 		m.turnsMu.RUnlock()
 		if busy {
 			continue
@@ -629,7 +733,7 @@ func (m *acpManager) closeSession(ctx context.Context, key, sessionID string) {
 	wasLoaded := m.loaded[sessionID]
 	delete(m.loaded, sessionID)
 	m.connMu.Unlock()
-	if conn != nil && conn.alive() && wasLoaded && sessionID != "" {
+	if conn != nil && conn.alive() && wasLoaded && conn.caps.SessionCapabilities.Close != nil {
 		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		_, _ = conn.call(closeCtx, "session/close", map[string]any{"sessionId": sessionID})
 		cancel()
@@ -648,13 +752,13 @@ func (m *acpManager) ensureConn(ctx context.Context) (*acpConn, error) {
 		m.conn = nil
 	}
 	m.loaded = map[string]bool{}
-	conn, err := startACPConn(ctx, m.daemon.cfg.ACPCommand, m.cwd, m.daemon.logger, m.handleRequest, m.handleNotify)
+	conn, err := startACPConn(m.daemon.cfg.ACPCommand, m.cwd, m.daemon.logger, m.handleRequest, m.handleNotify)
 	if err != nil {
 		return nil, err
 	}
-	initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	initCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
 	defer cancel()
-	_, err = conn.call(initCtx, "initialize", map[string]any{
+	raw, err := conn.call(initCtx, "initialize", map[string]any{
 		"protocolVersion":    1,
 		"clientCapabilities": map[string]any{},
 		"clientInfo": map[string]any{
@@ -666,6 +770,19 @@ func (m *acpManager) ensureConn(ctx context.Context) (*acpConn, error) {
 		conn.close()
 		return nil, err
 	}
+	var res struct {
+		ProtocolVersion   int             `json:"protocolVersion"`
+		AgentCapabilities acpCapabilities `json:"agentCapabilities"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		conn.close()
+		return nil, fmt.Errorf("parse acp initialize result: %w", err)
+	}
+	if res.ProtocolVersion != 1 {
+		conn.close()
+		return nil, fmt.Errorf("acp agent speaks protocol version %d; intern supports version 1", res.ProtocolVersion)
+	}
+	conn.caps = res.AgentCapabilities
 	m.conn = conn
 	return conn, nil
 }
@@ -690,183 +807,253 @@ func (m *acpManager) mcpServersParam() []map[string]any {
 	}
 }
 
-func (m *acpManager) sessionMeta() map[string]any {
-	return map[string]any{
-		"antigravity": map[string]any{
-			"eagerMcpServers": []string{"intern"},
-			"systemPrompt": map[string]any{
-				"append": internSystemPrompt,
-			},
-		},
-	}
-}
-
-func (m *acpManager) acquireSession(ctx context.Context, threadKey string, ev QueueEvent) (*acpConn, string, error) {
-	conn, err := m.ensureConn(ctx)
+func (m *acpManager) acquireSession(ctx context.Context, threadKey string, ev QueueEvent) (conn *acpConn, sessionID string, fresh bool, err error) {
+	conn, err = m.ensureConn(ctx)
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
-	mcpServers := m.mcpServersParam()
-	meta := m.sessionMeta()
-
-	if rec, ok := m.sessions.Get(threadKey); ok && rec.SessionID != "" && (rec.Cwd == "" || rec.Cwd == m.cwd) {
+	if rec, ok := m.sessions.Get(threadKey); ok && rec.Cwd == m.cwd {
 		m.connMu.Lock()
 		alreadyLoaded := m.loaded[rec.SessionID]
 		m.connMu.Unlock()
 		if alreadyLoaded {
-			return conn, rec.SessionID, nil
+			return conn, rec.SessionID, false, nil
 		}
-		resCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		_, resumeErr := conn.call(resCtx, "session/resume", map[string]any{
-			"sessionId":  rec.SessionID,
-			"cwd":        m.cwd,
-			"mcpServers": mcpServers,
-			"_meta":      meta,
-		})
-		cancel()
-		if resumeErr == nil {
-			m.connMu.Lock()
-			m.loaded[rec.SessionID] = true
-			m.connMu.Unlock()
-			m.configureSession(ctx, conn, rec.SessionID)
-			m.daemon.logger.Printf("acp resumed session %s (thread=%s)", rec.SessionID, threadKey)
-			return conn, rec.SessionID, nil
+		if method := conn.restoreMethod(); method != "" {
+			state, restoreErr := m.openSession(ctx, conn, method, rec.SessionID)
+			if restoreErr == nil {
+				if err := m.configureSession(ctx, conn, state); err != nil {
+					return nil, "", false, err
+				}
+				m.markLoaded(rec.SessionID)
+				m.daemon.logger.Printf("acp restored session %s with %s (thread=%s)", rec.SessionID, method, threadKey)
+				return conn, rec.SessionID, false, nil
+			}
+			if ctx.Err() != nil {
+				return nil, "", false, ctx.Err()
+			}
+			m.daemon.logger.Printf("acp %s %s failed (%v); creating new session", method, rec.SessionID, restoreErr)
 		}
-		m.daemon.logger.Printf("acp session/resume %s failed (%v); creating new session", rec.SessionID, resumeErr)
 	}
 
-	newCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	raw, err := conn.call(newCtx, "session/new", map[string]any{
+	state, err := m.openSession(ctx, conn, "session/new", "")
+	if err != nil {
+		return nil, "", false, err
+	}
+	if err := m.configureSession(ctx, conn, state); err != nil {
+		return nil, "", false, err
+	}
+	m.markLoaded(state.SessionID)
+	if err := m.saveSession(threadKey, state.SessionID, ev); err != nil {
+		return nil, "", false, err
+	}
+	m.daemon.logger.Printf("acp started session %s (thread=%s)", state.SessionID, threadKey)
+	return conn, state.SessionID, true, nil
+}
+
+func (c *acpConn) restoreMethod() string {
+	if c.caps.SessionCapabilities.Resume != nil {
+		return "session/resume"
+	}
+	if c.caps.LoadSession {
+		return "session/load"
+	}
+	return ""
+}
+
+func (m *acpManager) openSession(ctx context.Context, conn *acpConn, method, sessionID string) (acpSessionState, error) {
+	params := map[string]any{
 		"cwd":        m.cwd,
-		"mcpServers": mcpServers,
-		"_meta":      meta,
-	})
-	cancel()
+		"mcpServers": m.mcpServersParam(),
+	}
+	if sessionID != "" {
+		params["sessionId"] = sessionID
+	}
+	callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
+	defer cancel()
+	raw, err := conn.call(callCtx, method, params)
 	if err != nil {
-		return nil, "", err
+		return acpSessionState{}, err
 	}
-	var res struct {
-		SessionID string `json:"sessionId"`
+	var state acpSessionState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return acpSessionState{}, fmt.Errorf("parse acp %s result: %w", method, err)
 	}
-	if err := json.Unmarshal(raw, &res); err != nil || strings.TrimSpace(res.SessionID) == "" {
-		return nil, "", fmt.Errorf("acp session/new returned invalid sessionId: %s", string(raw))
+	if sessionID != "" {
+		state.SessionID = sessionID
 	}
+	if state.SessionID == "" {
+		return acpSessionState{}, fmt.Errorf("acp %s returned no sessionId: %s", method, raw)
+	}
+	return state, nil
+}
+
+func (m *acpManager) markLoaded(sessionID string) {
 	m.connMu.Lock()
-	m.loaded[res.SessionID] = true
+	m.loaded[sessionID] = true
 	m.connMu.Unlock()
-	m.configureSession(ctx, conn, res.SessionID)
-	_ = m.sessions.Put(threadKey, sessionRecord{
-		SessionID:    res.SessionID,
-		ChannelID:    ev.ChannelID,
-		ThreadRootID: ev.ThreadRootID,
-		Cwd:          m.cwd,
-		LastUsed:     time.Now().Unix(),
-	})
-	m.daemon.logger.Printf("acp started session %s (thread=%s)", res.SessionID, threadKey)
-	return conn, res.SessionID, nil
 }
 
-func (m *acpManager) configureSession(ctx context.Context, conn *acpConn, sessionID string) {
-	if mode := strings.TrimSpace(m.daemon.cfg.ACPMode); mode != "" && !strings.EqualFold(mode, "none") {
-		c, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if _, err := conn.call(c, "session/set_mode", map[string]any{
-			"sessionId": sessionID,
-			"modeId":    mode,
-		}); err != nil {
-			m.daemon.logger.Printf("acp set_mode %s failed: %v", mode, err)
-		}
-		cancel()
-	}
-	if model := strings.TrimSpace(m.daemon.cfg.ACPModel); model != "" {
-		c, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if _, err := conn.call(c, "session/set_model", map[string]any{
-			"sessionId": sessionID,
-			"modelId":   model,
-		}); err != nil {
-			m.daemon.logger.Printf("acp set_model %s failed: %v", model, err)
-		}
-		cancel()
-	}
-}
-
-func (m *acpManager) handleEvent(ctx context.Context, threadKey string, ev QueueEvent) error {
-	if _, err := m.daemon.irvc.ToggleReaction(ev.MessageID, "👍"); err != nil {
-		m.daemon.logger.Printf("pickup react failed (msg=%d): %v", ev.MessageID, err)
-	}
-	typingCtx, stopTyping := context.WithCancel(ctx)
-	defer stopTyping()
-	go m.typingLoop(typingCtx, ev.ChannelID)
-
-	_, hasSession := m.sessions.Get(threadKey)
-	promptText := m.buildPrompt(ev, !hasSession)
-	conn, sessionID, err := m.acquireSession(ctx, threadKey, ev)
-	if err != nil {
-		return err
-	}
-
-	turn := &activeTurn{
-		threadKey: threadKey,
-		sessionID: sessionID,
-		event:     ev,
-	}
-	m.turnsMu.Lock()
-	m.byThreadKey[threadKey] = turn
-	m.bySessionID[sessionID] = turn
-	m.turnsMu.Unlock()
-	defer func() {
-		m.turnsMu.Lock()
-		delete(m.byThreadKey, threadKey)
-		delete(m.bySessionID, sessionID)
-		m.turnsMu.Unlock()
-	}()
-
-	start := time.Now()
-	raw, err := conn.call(ctx, "session/prompt", map[string]any{
-		"sessionId": sessionID,
-		"prompt": []map[string]any{
-			{"type": "text", "text": promptText},
-		},
-	})
-	if err != nil {
-		if !conn.alive() {
-			m.connMu.Lock()
-			if m.conn == conn {
-				m.conn = nil
-				m.loaded = map[string]bool{}
-			}
-			m.connMu.Unlock()
-		}
-		return err
-	}
-
-	var res acpPromptResult
-	if json.Unmarshal(raw, &res) == nil {
-		m.daemon.logger.Printf("acp turn finished (thread=%s, %s, stop=%s, tokens=%d)",
-			threadKey, time.Since(start).Round(time.Millisecond), res.StopReason, res.Usage.TotalTokens)
-	}
-
-	if !turn.hasResponded() {
-		if fallback := turn.assistantText(); fallback != "" {
-			if _, err := m.daemon.postTurnReply(turn, fallback, "direct"); err != nil {
-				m.daemon.logger.Printf("fallback reply blocked (%s): %v; prompting rewrite", threadKey, err)
-				_, _ = conn.call(ctx, "session/prompt", map[string]any{
-					"sessionId": sessionID,
-					"prompt": []map[string]any{
-						{"type": "text", "text": fmt.Sprintf("Your previous reply was not posted because: %v. Rewrite it cleanly and send it with intern_reply.", err)},
-					},
-				})
-			}
-		}
-	}
-
-	_ = m.sessions.Put(threadKey, sessionRecord{
+func (m *acpManager) saveSession(threadKey, sessionID string, ev QueueEvent) error {
+	return m.sessions.Put(threadKey, sessionRecord{
 		SessionID:    sessionID,
 		ChannelID:    ev.ChannelID,
 		ThreadRootID: ev.ThreadRootID,
 		Cwd:          m.cwd,
 		LastUsed:     time.Now().Unix(),
 	})
+}
+
+func (m *acpManager) configureSession(ctx context.Context, conn *acpConn, state acpSessionState) error {
+	for _, want := range []struct{ category, value string }{
+		{"mode", m.daemon.cfg.ACPMode},
+		{"model", m.daemon.cfg.ACPModel},
+	} {
+		if want.value == "" {
+			continue
+		}
+		method, params, err := sessionSettingCall(state, want.category, want.value)
+		if err != nil {
+			return err
+		}
+		if method == "" {
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
+		_, err = conn.call(callCtx, method, params)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("apply acp_%s %q: %w", want.category, want.value, err)
+		}
+	}
 	return nil
+}
+
+func sessionSettingCall(state acpSessionState, category, value string) (method string, params map[string]any, err error) {
+	for _, opt := range state.ConfigOptions {
+		if opt.Category != category && opt.ID != category {
+			continue
+		}
+		if opt.CurrentValue == value {
+			return "", nil, nil
+		}
+		return "session/set_config_option", map[string]any{
+			"sessionId": state.SessionID,
+			"configId":  opt.ID,
+			"value":     value,
+		}, nil
+	}
+	if category == "mode" && state.Modes != nil {
+		if state.Modes.CurrentModeID == value {
+			return "", nil, nil
+		}
+		return "session/set_mode", map[string]any{
+			"sessionId": state.SessionID,
+			"modeId":    value,
+		}, nil
+	}
+	return "", nil, fmt.Errorf("acp agent offers no %s setting; remove acp_%s from the intern config", category, category)
+}
+
+func (m *acpManager) handleEvent(ctx context.Context, threadKey string, ev QueueEvent) {
+	_, retry, err := m.daemon.ensureReaction(ev.MessageID, pickupReaction)
+	if err != nil {
+		m.daemon.logger.Printf("pickup react failed (msg=%d): %v", ev.MessageID, err)
+	}
+	typingCtx, stopTyping := context.WithCancel(ctx)
+	defer stopTyping()
+	go m.typingLoop(typingCtx, ev.ChannelID)
+
+	turn := &activeTurn{threadKey: threadKey, event: ev}
+	err = m.runTurn(ctx, turn, retry)
+	if err == nil || ctx.Err() != nil {
+		return
+	}
+	m.daemon.logger.Printf("acp turn failed (%s seq=%d): %v", threadKey, ev.Seq, err)
+	if noticeErr := m.daemon.postFailureNotice(turn, err); noticeErr != nil {
+		m.daemon.logger.Printf("failure notice not posted (%s): %v", threadKey, noticeErr)
+	}
+}
+
+func (m *acpManager) runTurn(ctx context.Context, turn *activeTurn, retry bool) error {
+	ev := turn.event
+	conn, sessionID, fresh, err := m.acquireSession(ctx, turn.threadKey, ev)
+	if err != nil {
+		return err
+	}
+	turn.sessionID = sessionID
+	m.turnsMu.Lock()
+	m.byThreadKey[turn.threadKey] = turn
+	m.bySessionID[sessionID] = turn
+	m.turnsMu.Unlock()
+	defer func() {
+		m.turnsMu.Lock()
+		delete(m.byThreadKey, turn.threadKey)
+		delete(m.bySessionID, sessionID)
+		m.turnsMu.Unlock()
+	}()
+
+	text := m.buildPrompt(ev, fresh)
+	if retry {
+		text += "\nThis EVENT is a retry after intern restarted. Finish it without repeating messages you already sent.\n"
+	}
+	stopReason, err := m.prompt(ctx, conn, turn, text)
+	if err != nil {
+		return err
+	}
+	if !turn.hasResponded() {
+		if err := m.postFinalMessage(ctx, conn, turn, stopReason); err != nil {
+			return err
+		}
+	}
+	return m.saveSession(turn.threadKey, sessionID, ev)
+}
+
+func (m *acpManager) prompt(ctx context.Context, conn *acpConn, turn *activeTurn, text string) (string, error) {
+	turn.endText()
+	start := time.Now()
+	raw, err := conn.call(ctx, "session/prompt", map[string]any{
+		"sessionId": turn.sessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": text}},
+	})
+	if ctx.Err() != nil {
+		if err := conn.notify("session/cancel", map[string]any{"sessionId": turn.sessionID}); err != nil {
+			m.daemon.logger.Printf("acp session/cancel %s failed: %v", turn.sessionID, err)
+		}
+		return "", ctx.Err()
+	}
+	if err != nil {
+		return "", err
+	}
+	var res acpPromptResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", fmt.Errorf("parse acp session/prompt result: %w", err)
+	}
+	m.daemon.logger.Printf("acp turn finished (thread=%s, %s, stop=%s, tokens=%d)",
+		turn.threadKey, time.Since(start).Round(time.Millisecond), res.StopReason, res.Usage.TotalTokens)
+	return res.StopReason, nil
+}
+
+func (m *acpManager) postFinalMessage(ctx context.Context, conn *acpConn, turn *activeTurn, stopReason string) error {
+	text := turn.assistantText()
+	if text == "" || stopReason == "cancelled" {
+		return turn.stopError(stopReason)
+	}
+	blocked := m.daemon.checkContent(turn.event.ChannelID, text)
+	if blocked != nil {
+		m.daemon.logger.Printf("fallback reply blocked (%s): %v; prompting rewrite", turn.threadKey, blocked)
+		if _, err := m.prompt(ctx, conn, turn, fmt.Sprintf(
+			"Your previous reply was not posted because: %v. Rewrite it cleanly and send it with intern_reply (turn=%s).",
+			blocked, turn.threadKey)); err != nil {
+			return err
+		}
+		if turn.hasResponded() {
+			return nil
+		}
+		text = turn.assistantText()
+	}
+	_, err := m.daemon.postTurnReply(turn, text, "")
+	return err
 }
 
 func (m *acpManager) typingLoop(ctx context.Context, channelID int64) {
@@ -887,6 +1074,9 @@ const freshSessionRecentLimit = 15
 
 func (m *acpManager) buildPrompt(ev QueueEvent, isFresh bool) string {
 	var b strings.Builder
+	if isFresh {
+		b.WriteString("INSTRUCTIONS\n" + internInstructions + "\nEND INSTRUCTIONS\n\n")
+	}
 	b.WriteString(formatEventHeader(ev))
 	b.WriteByte('\n')
 	opts := catchupOpts{
@@ -924,8 +1114,8 @@ func formatEventHeader(ev QueueEvent) string {
 		}
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "EVENT %s #%d channel=%d(%q) scope=%s msg=%d",
-		ev.Kind, ev.Seq, ev.ChannelID, ev.ChannelName, scope, ev.MessageID)
+	fmt.Fprintf(&b, "EVENT %s #%d turn=%s channel=%d(%q) scope=%s msg=%d",
+		ev.Kind, ev.Seq, threadKeyForEvent(ev), ev.ChannelID, ev.ChannelName, scope, ev.MessageID)
 	if ev.ReplyToID > 0 {
 		fmt.Fprintf(&b, " reply_to=%d", ev.ReplyToID)
 	}
@@ -968,23 +1158,22 @@ func (m *acpManager) handleNotify(msg acpMessage) {
 	}
 	var update struct {
 		SessionUpdate string `json:"sessionUpdate"`
-		Text          string `json:"text"`
+		MessageID     string `json:"messageId"`
 		Content       struct {
-			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
 	}
-	if json.Unmarshal(params.Update, &update) != nil {
+	if err := json.Unmarshal(params.Update, &update); err != nil && update.SessionUpdate == "" {
+		m.daemon.logger.Printf("acp sent invalid session/update: %v", err)
 		return
 	}
-	if update.SessionUpdate == "agent_message_chunk" {
-		chunk := update.Content.Text
-		if chunk == "" {
-			chunk = update.Text
+	switch update.SessionUpdate {
+	case "agent_message_chunk":
+		if update.Content.Text != "" {
+			turn.appendText(update.MessageID, update.Content.Text)
 		}
-		if chunk != "" {
-			turn.appendText(chunk)
-		}
+	case "tool_call":
+		turn.endText()
 	}
 }
 
@@ -1004,68 +1193,58 @@ func (m *acpManager) handleRequest(msg acpMessage) {
 		_ = conn.replyError(msg.ID, -32602, "invalid permission params: "+err.Error())
 		return
 	}
-	allowID, denyID := pickACPOptions(params.Options)
-	tool := strings.TrimSpace(params.ToolCall.Name)
-	if tool == "" {
-		tool = strings.TrimSpace(params.ToolCall.Kind)
-	}
-	if isInternMCPTool(tool, params.ToolCall) && allowID != "" {
-		_ = replyACPOption(conn, msg.ID, allowID)
+	if isInternTool(params.ToolCall) {
+		m.replyPermission(conn, msg.ID, params.Options, "allow_once", "allow_always")
 		return
 	}
-	m.daemon.logger.Printf("acp denied permission request for %s (no interactive approval handler)", tool)
-	_ = replyACPOption(conn, msg.ID, denyID)
+	tool := params.ToolCall.label()
+	m.daemon.logger.Printf("acp denied permission request for %s; allow it in the agent's own configuration", tool)
+	if turn := m.activeTurnForSession(params.SessionID); turn != nil {
+		turn.markDenied(tool)
+	}
+	m.replyPermission(conn, msg.ID, params.Options, "reject_once", "reject_always")
 }
 
-func replyACPOption(conn *acpConn, id json.RawMessage, optionID string) error {
-	if optionID == "" {
-		return conn.replyResult(id, map[string]any{
-			"outcome": map[string]any{"outcome": "cancelled"},
-		})
+func (m *acpManager) replyPermission(conn *acpConn, id json.RawMessage, options []acpOption, kinds ...string) {
+	outcome := map[string]any{"outcome": "cancelled"}
+	if optionID := optionOfKind(options, kinds...); optionID != "" {
+		outcome = map[string]any{"outcome": "selected", "optionId": optionID}
 	}
-	return conn.replyResult(id, map[string]any{
-		"outcome": map[string]any{
-			"outcome":  "selected",
-			"optionId": optionID,
-		},
-	})
+	if err := conn.replyResult(id, map[string]any{"outcome": outcome}); err != nil {
+		m.daemon.logger.Printf("acp permission reply failed: %v", err)
+	}
 }
 
-func pickACPOptions(options []acpOption) (allowID string, denyID string) {
-	for _, opt := range options {
-		id := opt.resolvedID()
-		if id == "" {
-			continue
-		}
-		kind := strings.ToLower(opt.Kind)
-		name := strings.ToLower(opt.Name)
-		switch {
-		case allowID == "" && (kind == "allow_once" || strings.HasPrefix(kind, "allow") || strings.Contains(name, "allow")):
-			allowID = id
-		case denyID == "" && (kind == "reject_once" || strings.HasPrefix(kind, "reject") || strings.Contains(name, "deny") || strings.Contains(name, "reject")):
-			denyID = id
-		}
-	}
-	return allowID, denyID
-}
-
-func isInternMCPTool(name string, tc acpToolCall) bool {
-	for _, s := range []string{name, tc.Name, tc.Title} {
-		lower := strings.ToLower(strings.TrimSpace(s))
-		if strings.HasPrefix(lower, "intern_") || strings.HasPrefix(lower, "mcp_intern_") || strings.Contains(lower, "mcp__intern__") || strings.HasPrefix(lower, "intern/") {
-			return true
-		}
-	}
-	if srv, ok := tc.Args["ServerName"].(string); ok && strings.EqualFold(strings.TrimSpace(srv), "intern") {
-		return true
-	}
-	if len(tc.RawInput) > 0 {
-		var raw map[string]any
-		if json.Unmarshal(tc.RawInput, &raw) == nil {
-			if srv, ok := raw["ServerName"].(string); ok && strings.EqualFold(strings.TrimSpace(srv), "intern") {
-				return true
+func optionOfKind(options []acpOption, kinds ...string) string {
+	for _, kind := range kinds {
+		for _, opt := range options {
+			if opt.Kind == kind {
+				return opt.OptionID
 			}
 		}
 	}
-	return false
+	return ""
+}
+
+func (tc acpToolCall) label() string {
+	for _, s := range []string{tc.Name, tc.Kind, tc.Title} {
+		if s != "" {
+			return s
+		}
+	}
+	return "an unnamed tool"
+}
+
+func isInternTool(tc acpToolCall) bool {
+	name := tc.Name
+	if name == "" {
+		name = tc.Title
+	}
+	for _, prefix := range []string{"mcp__intern__", "intern/", "intern_intern_"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			name = "intern_" + strings.TrimPrefix(rest, "intern_")
+			break
+		}
+	}
+	return slices.ContainsFunc(mcpTools, func(t mcpTool) bool { return t.Name == name })
 }

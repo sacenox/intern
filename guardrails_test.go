@@ -10,52 +10,42 @@ func TestResolveReplyTarget(t *testing.T) {
 	topShared := QueueEvent{ChannelID: 54, ChannelType: "text", MessageID: 200}
 	inThread := QueueEvent{ChannelID: 54, ChannelType: "text", MessageID: 210, ThreadRootID: 200}
 
-	got, err := resolveReplyTarget(topShared, false, "", 200, false)
+	got, err := resolveReplyTarget(topShared, false, "", 200)
 	if err != nil || got.ReplyToID != 0 || got.ThreadRootID != 200 || !got.StartedWork {
 		t.Fatalf("channel reply should always thread on msg 200: %+v (%v)", got, err)
 	}
 
-	got, err = resolveReplyTarget(topShared, false, "direct", 205, false)
+	got, err = resolveReplyTarget(topShared, false, "direct", 205)
 	if err != nil || got.ReplyToID != 0 || got.ThreadRootID != 200 || !got.StartedWork {
 		t.Fatalf("channel reply with direct mode must still thread on msg 200: %+v (%v)", got, err)
 	}
 
-	got, err = resolveReplyTarget(topShared, false, "", 200, true)
-	if err != nil || got.ThreadRootID != 200 || !got.StartedWork {
-		t.Fatalf("upload in channel should thread on msg 200: %+v (%v)", got, err)
-	}
-
-	got, err = resolveReplyTarget(topDM, false, "", 100, false)
+	got, err = resolveReplyTarget(topDM, false, "", 100)
 	if err != nil || got.ThreadRootID != 0 || got.ReplyToID != 0 {
 		t.Fatalf("latest DM reply should be plain inline: %+v (%v)", got, err)
 	}
 
-	got, err = resolveReplyTarget(topDM, false, "direct", 105, false)
+	got, err = resolveReplyTarget(topDM, false, "direct", 105)
 	if err != nil || got.ThreadRootID != 0 || got.ReplyToID != 100 {
 		t.Fatalf("non-latest DM reply should quote msg 100: %+v (%v)", got, err)
 	}
 
-	got, err = resolveReplyTarget(topDM, false, "thread", 105, false)
+	got, err = resolveReplyTarget(topDM, false, "thread", 105)
 	if err != nil || got.ThreadRootID != 100 || got.ReplyToID != 0 || !got.StartedWork {
 		t.Fatalf("explicit DM thread mode should anchor on msg 100: %+v (%v)", got, err)
 	}
 
-	got, err = resolveReplyTarget(topDM, true, "", 105, false)
+	got, err = resolveReplyTarget(topDM, true, "", 105)
 	if err != nil || got.ThreadRootID != 100 {
 		t.Fatalf("subsequent DM reply after work thread started should stay in thread 100: %+v (%v)", got, err)
 	}
 
-	got, err = resolveReplyTarget(topDM, false, "", 100, true)
-	if err != nil || got.ThreadRootID != 0 || got.ReplyToID != 0 {
-		t.Fatalf("upload in DM should default to direct when latest: %+v (%v)", got, err)
-	}
-
-	got, err = resolveReplyTarget(inThread, false, "direct", 220, false)
+	got, err = resolveReplyTarget(inThread, false, "direct", 220)
 	if err != nil || got.ThreadRootID != 200 || got.ReplyToID != 0 {
 		t.Fatalf("reply inside existing thread must always stay locked to thread 200: %+v (%v)", got, err)
 	}
 
-	if _, err := resolveReplyTarget(topShared, false, "bogus", 200, false); err == nil {
+	if _, err := resolveReplyTarget(topShared, false, "bogus", 200); err == nil {
 		t.Fatal("expected error for invalid mode")
 	}
 }
