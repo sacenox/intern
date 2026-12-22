@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,13 +68,16 @@ func (q *EventQueue) load() error {
 	}
 
 	if raw, err := os.ReadFile(q.cursorPath); err == nil {
-		val := strings.TrimSpace(string(raw))
-		if val != "" {
-			n, err := strconv.ParseInt(val, 10, 64)
+		for i, field := range strings.Fields(string(raw)) {
+			n, err := strconv.ParseInt(field, 10, 64)
 			if err != nil {
 				return fmt.Errorf("parse %s: %w", q.cursorPath, err)
 			}
-			q.cursor = n
+			if i == 0 {
+				q.cursor = n
+			} else {
+				q.acked[n] = true
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("read %s: %w", q.cursorPath, err)
@@ -154,23 +159,19 @@ func (q *EventQueue) Advance(seq int64) error {
 		return nil
 	}
 	q.acked[seq] = true
-	next := q.cursor
-	for q.acked[next+1] {
-		next++
-		delete(q.acked, next)
+	for q.acked[q.cursor+1] {
+		q.cursor++
+		delete(q.acked, q.cursor)
 	}
-	if next == q.cursor {
-		return nil
+	fields := []string{strconv.FormatInt(q.cursor, 10)}
+	for _, n := range slices.Sorted(maps.Keys(q.acked)) {
+		fields = append(fields, strconv.FormatInt(n, 10))
 	}
 	tmp := q.cursorPath + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.FormatInt(next, 10)+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(tmp, []byte(strings.Join(fields, " ")+"\n"), 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, q.cursorPath); err != nil {
-		return err
-	}
-	q.cursor = next
-	return nil
+	return os.Rename(tmp, q.cursorPath)
 }
 
 func (q *EventQueue) BacklogAndSubscribe(channelFilter string) ([]QueueEvent, chan QueueEvent, func()) {

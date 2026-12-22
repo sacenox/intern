@@ -56,6 +56,16 @@ func TestEventQueueAppendDedupAndOutOfOrderAck(t *testing.T) {
 		t.Fatalf("expected cursor 0 while seq 1 pending: total=%d unread=%d cursor=%d", total, unread, cursor)
 	}
 
+	restarted, err := openEventQueue(dir)
+	if err != nil {
+		t.Fatalf("reopen with pending gap: %v", err)
+	}
+	backlog, _, unsub := restarted.BacklogAndSubscribe("")
+	unsub()
+	if len(backlog) != 1 || backlog[0].Seq != 1 {
+		t.Fatalf("restart must replay only the unacked event: %+v", backlog)
+	}
+
 	if err := q.Advance(1); err != nil {
 		t.Fatalf("Advance 1: %v", err)
 	}
