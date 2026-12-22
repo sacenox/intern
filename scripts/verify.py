@@ -245,6 +245,21 @@ def scenario_question(make):
         expect(s.replies(a), "a question must reach the chat")
 
 
+def scenario_idle(make):
+    with make("idle", {"session_idle_ttl_sec": 4}) as s:
+        a = s.send(s.dev, "@intern reply with the single codeword osprey")
+        s.settle(1)
+        one_reply(s.replies(a), "osprey", "mention before the idle close")
+        b = s.send(s.ops, "@intern run `sleep 15` in the shell, then reply with the single codeword bison")
+        s.wait(lambda: "acp closed idle session" in s.log(), 30, "the idle session to close")
+        expect(s.status()["unreadEvents"] == 1, "the idle close must overlap a running turn")
+        s.send(s.dev, "@intern which codeword did you send in this thread? reply with only that word", a)
+        s.settle(3)
+        one_reply(s.replies(b), "bison", "turn running during the idle close")
+        expect(len(s.replies(a)) == 2 and "osprey" in s.replies(a)[-1].lower(), f"after idle close: {s.replies(a)}")
+        expect("session/close" not in s.log(), "session/close failed")
+
+
 def scenario_settings(make):
     with make("badmodel", {"acp_model": "nope/nope"}) as s:
         a = s.send(s.dev, "@intern hello")

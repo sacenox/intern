@@ -698,7 +698,8 @@ func (m *acpManager) threadWorker(ctx context.Context, key string) {
 }
 
 func (m *acpManager) evictLoop(ctx context.Context) {
-	ticker := time.NewTicker(5 * time.Minute)
+	ttl := time.Duration(m.daemon.cfg.SessionIdleTTLSec) * time.Second
+	ticker := time.NewTicker(min(ttl, 5*time.Minute))
 	defer ticker.Stop()
 	for {
 		select {
@@ -735,10 +736,16 @@ func (m *acpManager) closeSession(ctx context.Context, key, sessionID string) {
 	m.connMu.Unlock()
 	if conn != nil && conn.alive() && wasLoaded && conn.caps.SessionCapabilities.Close != nil {
 		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, _ = conn.call(closeCtx, "session/close", map[string]any{"sessionId": sessionID})
+		if _, err := conn.call(closeCtx, "session/close", map[string]any{"sessionId": sessionID}); err != nil {
+			m.daemon.logger.Printf("acp session/close %s failed: %v", sessionID, err)
+		}
 		cancel()
 	}
-	_ = m.sessions.Delete(key)
+	if err := m.sessions.Delete(key); err != nil {
+		m.daemon.logger.Printf("forget session %s failed: %v", sessionID, err)
+		return
+	}
+	m.daemon.logger.Printf("acp closed idle session %s (thread=%s)", sessionID, key)
 }
 
 func (m *acpManager) ensureConn(ctx context.Context) (*acpConn, error) {
