@@ -15,9 +15,9 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon [--acp-cmd CMD] [--model MODEL] [--mode MODE]  connect to irvc, drive an ACP agent, and serve MCP over Unix socket
-  mcp                                                   run the stdio MCP server
-  status                                                print daemon status as JSON
+  daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]  connect to irvc, drive an ACP agent, and serve MCP over Unix socket
+  mcp                                                                           run the stdio MCP server
+  status                                                                        print daemon status as JSON
 
 Global flags:
   --config PATH       config file path (default: $XDG_CONFIG_HOME/intern/config.json)
@@ -78,6 +78,7 @@ func runCLI(args []string) error {
 		dfs := flag.NewFlagSet("intern daemon", flag.ContinueOnError)
 		acpCmd := dfs.String("acp-cmd", "", "")
 		model := dfs.String("model", "", "")
+		thoughtLevel := dfs.String("thought-level", "", "")
 		mode := dfs.String("mode", "", "")
 		if err := dfs.Parse(rest[1:]); err != nil {
 			return err
@@ -86,6 +87,7 @@ func runCLI(args []string) error {
 			overrides.ACPCommand = strings.Fields(v)
 		}
 		overrides.ACPModel = strings.TrimSpace(*model)
+		overrides.ACPThoughtLevel = strings.TrimSpace(*thoughtLevel)
 		overrides.ACPMode = strings.TrimSpace(*mode)
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {

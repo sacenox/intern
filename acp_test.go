@@ -37,6 +37,7 @@ func TestSessionSettingCall(t *testing.T) {
 	}
 	options := parse(`{"sessionId":"s","configOptions":[
 		{"id":"model","category":"model","currentValue":"a/b"},
+		{"id":"effort","category":"thought_level","currentValue":"default"},
 		{"id":"agent","category":"mode","currentValue":"build"}]}`)
 	modes := parse(`{"sessionId":"s","modes":{"currentModeId":"ask"}}`)
 
@@ -46,6 +47,21 @@ func TestSessionSettingCall(t *testing.T) {
 	}
 	if method, _, err := sessionSettingCall(options, "model", "a/b"); err != nil || method != "" {
 		t.Fatalf("current value needs no call: %s %v", method, err)
+	}
+	method, params, err = sessionSettingCall(options, "thought_level", "high")
+	if err != nil || method != "session/set_config_option" || params["configId"] != "effort" || params["value"] != "high" {
+		t.Fatalf("config option thought_level: %s %v %v", method, params, err)
+	}
+	options.applyConfigUpdate(json.RawMessage(`{"configOptions":[
+		{"id":"model","category":"model","currentValue":"c/d"},
+		{"id":"effort","category":"thought_level","currentValue":"high"}]}`))
+	if method, _, err := sessionSettingCall(options, "thought_level", "high"); err != nil || method != "" {
+		t.Fatalf("updated current value needs no call: %s %v", method, err)
+	}
+	options.applyConfigUpdate(json.RawMessage(`{"configOptions":[
+		{"id":"model","category":"model","currentValue":"c/e"}]}`))
+	if _, _, err := sessionSettingCall(options, "thought_level", "high"); err == nil {
+		t.Fatal("expected an error when updated configOptions drop thought_level")
 	}
 	method, params, err = sessionSettingCall(modes, "mode", "code")
 	if err != nil || method != "session/set_mode" || params["modeId"] != "code" {

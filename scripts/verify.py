@@ -267,10 +267,14 @@ def scenario_settings(make):
         s.settle(2)
         one_reply(s.replies(a), "details are in the intern daemon log", "unknown model in a shared channel")
         one_reply(s.bot_top(s.dm, d), "model not found", "unknown model in a direct message")
-    with make("plan", {"acp_mode": "plan"}) as s:
+    with make("badthought", {"acp_thought_level": "nope"}) as s:
+        d = s.send(s.dm, "hello")
+        s.settle(1)
+        one_reply(s.bot_top(s.dm, d), "effort not found", "unknown thought level in a direct message")
+    with make("plan", {"acp_mode": "plan", "acp_thought_level": "high"}) as s:
         a = s.send(s.dev, "@intern reply with the single codeword gecko")
         s.settle(1)
-        one_reply(s.replies(a), "gecko", "plan mode")
+        one_reply(s.replies(a), "gecko", "plan mode with high thought level")
 
 
 def scenario_permissions(make):

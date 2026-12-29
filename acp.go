@@ -75,16 +75,27 @@ type acpCapabilities struct {
 	} `json:"sessionCapabilities"`
 }
 
+type acpConfigOption struct {
+	ID           string `json:"id"`
+	Category     string `json:"category"`
+	CurrentValue any    `json:"currentValue"`
+}
+
 type acpSessionState struct {
 	SessionID string `json:"sessionId"`
 	Modes     *struct {
 		CurrentModeID string `json:"currentModeId"`
 	} `json:"modes"`
-	ConfigOptions []struct {
-		ID           string `json:"id"`
-		Category     string `json:"category"`
-		CurrentValue any    `json:"currentValue"`
-	} `json:"configOptions"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+}
+
+func (s *acpSessionState) applyConfigUpdate(raw json.RawMessage) {
+	var next struct {
+		ConfigOptions *[]acpConfigOption `json:"configOptions"`
+	}
+	if json.Unmarshal(raw, &next) == nil && next.ConfigOptions != nil {
+		s.ConfigOptions = *next.ConfigOptions
+	}
 }
 
 type acpPermissionParams struct {
@@ -915,6 +926,7 @@ func (m *acpManager) configureSession(ctx context.Context, conn *acpConn, state 
 	for _, want := range []struct{ category, value string }{
 		{"mode", m.daemon.cfg.ACPMode},
 		{"model", m.daemon.cfg.ACPModel},
+		{"thought_level", m.daemon.cfg.ACPThoughtLevel},
 	} {
 		if want.value == "" {
 			continue
@@ -927,10 +939,13 @@ func (m *acpManager) configureSession(ctx context.Context, conn *acpConn, state 
 			continue
 		}
 		callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
-		_, err = conn.call(callCtx, method, params)
+		raw, err := conn.call(callCtx, method, params)
 		cancel()
 		if err != nil {
 			return fmt.Errorf("apply acp_%s %q: %w", want.category, want.value, err)
+		}
+		if method == "session/set_config_option" {
+			state.applyConfigUpdate(raw)
 		}
 	}
 	return nil

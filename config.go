@@ -22,6 +22,7 @@ type Config struct {
 	ContextMaxMessages  int               `json:"context_max_messages,omitempty"`
 	ACPCommand          []string          `json:"acp_command,omitempty"`
 	ACPModel            string            `json:"acp_model,omitempty"`
+	ACPThoughtLevel     string            `json:"acp_thought_level,omitempty"`
 	ACPMode             string            `json:"acp_mode,omitempty"`
 	SessionIdleTTLSec   int               `json:"session_idle_ttl_sec,omitempty"`
 	Token               string            `json:"-"`
@@ -107,6 +108,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODEL")); v != "" {
 		cfg.ACPModel = v
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_THOUGHT_LEVEL")); v != "" {
+		cfg.ACPThoughtLevel = v
+	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODE")); v != "" {
 		cfg.ACPMode = v
 	}
@@ -135,6 +139,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if overrides.ACPModel != "" {
 		cfg.ACPModel = overrides.ACPModel
 	}
+	if overrides.ACPThoughtLevel != "" {
+		cfg.ACPThoughtLevel = overrides.ACPThoughtLevel
+	}
 	if overrides.ACPMode != "" {
 		cfg.ACPMode = overrides.ACPMode
 	}
@@ -151,6 +158,7 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	cfg.ACPMode = strings.TrimSpace(cfg.ACPMode)
 	cfg.ACPModel = strings.TrimSpace(cfg.ACPModel)
+	cfg.ACPThoughtLevel = strings.TrimSpace(cfg.ACPThoughtLevel)
 	if cfg.SessionIdleTTLSec <= 0 {
 		cfg.SessionIdleTTLSec = 3600
 	}

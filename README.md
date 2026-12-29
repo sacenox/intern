@@ -80,7 +80,7 @@ intern [global flags] <command> [args]
 ```
 
 - Global flags (before `<command>`): `--config`, `--irvc-url`, `--repos-dir`, `--socket`, `--state-dir`
-- `intern daemon [--acp-cmd CMD] [--model MODEL] [--mode MODE]`
+- `intern daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]`
 - `intern mcp`
 - `intern status`
 
@@ -100,6 +100,7 @@ Precedence is CLI flag, then `$INTERN_*` environment variable, then the config f
 | `channel_scopes` | none | none | Map of channel ID or name to `private` or `shared` (defaults: `private` for DMs, `shared` for channels) |
 | `acp_command` | `INTERN_ACP_COMMAND` | `--acp-cmd` (`daemon`) | ACP server command (JSON string array in config, whitespace-separated in env/flag; default `["opencode", "acp"]`) |
 | `acp_model` | `INTERN_ACP_MODEL` | `--model` (`daemon`) | Optional model ID, applied through the agent's `model` session config option (`opencode models` lists values for `opencode`) |
+| `acp_thought_level` | `INTERN_ACP_THOUGHT_LEVEL` | `--thought-level` (`daemon`) | Optional reasoning effort, applied through the agent's `thought_level` session config option (e.g. `low`, `medium`, `high`, `xhigh` for `opencode`) |
 | `acp_mode` | `INTERN_ACP_MODE` | `--mode` (`daemon`) | Optional agent mode, applied through the agent's `mode` session config option or `session/set_mode` (`build` or `plan` for `opencode`; defaults to the agent's own) |
 | `session_idle_ttl_sec` | `INTERN_SESSION_IDLE_TTL_SEC` | none | Seconds before idle ACP sessions are closed (default `3600`) |
 | `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages returned by `intern_catchup` when a channel has no cursor (default `50`) |
