@@ -154,9 +154,12 @@ func loadConfig(path string, overrides Config) (Config, error) {
 		cfg.StateDir = defaultStateDir()
 	}
 	if len(cfg.ACPCommand) == 0 {
-		cfg.ACPCommand = []string{"opencode", "acp"}
+		cfg.ACPCommand = []string{"agy", "acp"}
 	}
 	cfg.ACPMode = strings.TrimSpace(cfg.ACPMode)
+	if cfg.ACPMode == "" {
+		cfg.ACPMode = "auto"
+	}
 	cfg.ACPModel = strings.TrimSpace(cfg.ACPModel)
 	cfg.ACPThoughtLevel = strings.TrimSpace(cfg.ACPThoughtLevel)
 	if cfg.SessionIdleTTLSec <= 0 {

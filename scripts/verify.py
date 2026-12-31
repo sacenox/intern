@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import pathlib
+import shlex
 import shutil
 import signal
 import socket
@@ -26,13 +27,23 @@ class Stack:
     def __init__(self, args, base, name, config=None, agent_config=None):
         self.args = args
         self.name = name
+        self.acp_cmd = shlex.split(args.acp_cmd)
+        self.is_opencode = pathlib.Path(self.acp_cmd[0]).name == "opencode"
+        self.is_agy = pathlib.Path(self.acp_cmd[0]).name == "agy"
         self.home = base / name
         self.repos = self.home / "repos"
         self.run = self.home / "run"
         self.repos.mkdir(parents=True)
         self.run.mkdir(mode=0o700)
+        if self.is_agy:
+            real_gemini = pathlib.Path.home() / ".gemini"
+            if real_gemini.exists():
+                (self.home / ".gemini").symlink_to(real_gemini)
         if agent_config:
-            (self.repos / "opencode.json").write_text(json.dumps(agent_config))
+            if self.is_opencode:
+                (self.repos / "opencode.json").write_text(json.dumps(agent_config))
+            elif "acp_mode" not in (config or {}):
+                config = {"acp_mode": "default", **(config or {})}
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -47,16 +58,23 @@ class Stack:
             "IRVC_MEDIA_DIR": str(self.home / "media"),
             "IRVC_EMOJI_DIR": str(self.home / "emojis"),
         }
-        self.config = self.home / "intern.json"
-        self.config.write_text(json.dumps({
+        cfg = {
             "irvc_url": self.url,
             "repos_dir": str(self.repos),
             "state_dir": str(self.home / "state"),
             "allowed_channels": ["*-dev"],
             "allowed_dm_users": ["alice"],
-            "acp_model": args.model,
-            **(config or {}),
-        }))
+            "acp_command": self.acp_cmd,
+        }
+        if args.mode:
+            cfg["acp_mode"] = args.mode
+        elif self.is_opencode:
+            cfg["acp_mode"] = "none"
+        if args.model:
+            cfg["acp_model"] = args.model
+        cfg |= (config or {})
+        self.config = self.home / "intern.json"
+        self.config.write_text(json.dumps(cfg))
         self.irvc = None
         self.daemon = None
 
@@ -81,7 +99,8 @@ class Stack:
 
     def __exit__(self, *_):
         self.stop_daemon()
-        subprocess.run([self.args.opencode, "service", "stop"], env=self.env, capture_output=True, timeout=20)
+        if self.is_opencode:
+            subprocess.run([self.acp_cmd[0], "service", "stop"], env=self.env, capture_output=True, timeout=20)
         if self.irvc:
             self.irvc.terminate()
             self.irvc.wait(10)
@@ -266,11 +285,17 @@ def scenario_settings(make):
         d = s.send(s.dm, "hello")
         s.settle(2)
         one_reply(s.replies(a), "details are in the intern daemon log", "unknown model in a shared channel")
-        one_reply(s.bot_top(s.dm, d), "model not found", "unknown model in a direct message")
+        dm_replies = s.bot_top(s.dm, d)
+        expect(len(dm_replies) == 1, f"unknown model in a direct message: want one reply, got {dm_replies}")
+        expect(any(k in dm_replies[0].lower() for k in ("model not found", "unknown model", "nope/nope")),
+               f"unknown model in a direct message: unexpected {dm_replies[0]!r}")
     with make("badthought", {"acp_thought_level": "nope"}) as s:
         d = s.send(s.dm, "hello")
         s.settle(1)
-        one_reply(s.bot_top(s.dm, d), "effort not found", "unknown thought level in a direct message")
+        dm_replies = s.bot_top(s.dm, d)
+        expect(len(dm_replies) == 1, f"unknown thought level in a direct message: want one reply, got {dm_replies}")
+        expect(any(k in dm_replies[0].lower() for k in ("effort not found", "thinking level", "nope")),
+               f"unknown thought level in a direct message: unexpected {dm_replies[0]!r}")
     with make("plan", {"acp_mode": "plan", "acp_thought_level": "high"}) as s:
         a = s.send(s.dev, "@intern reply with the single codeword gecko")
         s.settle(1)
@@ -295,11 +320,12 @@ SCENARIOS = {
 
 
 def main():
-    p = argparse.ArgumentParser(description="Verify intern end to end with a real irvc and a real opencode.")
+    p = argparse.ArgumentParser(description="Verify intern end to end with a real irvc and an ACP agent (default agy acp).")
     p.add_argument("scenarios", nargs="*", help=f"default: all of {', '.join(SCENARIOS)}")
     p.add_argument("--irvc", default=str(ROOT.parent / "irvc" / "irvc"))
-    p.add_argument("--opencode", default=shutil.which("opencode") or "opencode")
-    p.add_argument("--model", default="opencode-go/deepseek-v4.1-flash")
+    p.add_argument("--acp-cmd", default=f"{shutil.which('agy') or 'agy'} acp")
+    p.add_argument("--mode", default="")
+    p.add_argument("--model", default="")
     p.add_argument("--timeout", type=int, default=90)
     p.add_argument("--keep", action="store_true")
     args = p.parse_args()

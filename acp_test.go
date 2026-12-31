@@ -13,8 +13,35 @@ func TestIsInternToolRejectsLookalikes(t *testing.T) {
 		{acpToolCall{Name: "intern_reply"}, true},
 		{acpToolCall{Name: "intern_intern_reply"}, true},
 		{acpToolCall{Name: "mcp__intern__intern_reply"}, true},
+		{acpToolCall{Name: "mcp_intern_intern_status"}, true},
+		{acpToolCall{Name: "mcp_intern_reply"}, true},
 		{acpToolCall{Title: "intern/intern_reply"}, true},
+		{acpToolCall{
+			Name: "call_mcp_tool",
+			Args: map[string]any{"ServerName": "intern", "ToolName": "intern_reply"},
+		}, true},
+		{acpToolCall{
+			Name:     "call_mcp_tool",
+			RawInput: json.RawMessage(`{"ServerName":"intern_707b6ad4","ToolName":"intern_status"}`),
+		}, true},
+		{acpToolCall{
+			Name: "call_mcp_tool",
+			Args: map[string]any{"ServerName": "intern", "ToolName": "other_tool"},
+		}, false},
+		{acpToolCall{
+			Name: "call_mcp_tool",
+			Args: map[string]any{"ServerName": "other", "ToolName": "intern_reply"},
+		}, false},
+		{acpToolCall{
+			Name: "call_mcp_tool",
+			Args: map[string]any{"ServerName": "intern_evil", "ToolName": "intern_reply"},
+		}, false},
+		{acpToolCall{
+			Name: "run_command",
+			Args: map[string]any{"ServerName": "intern", "ToolName": "intern_reply"},
+		}, false},
 		{acpToolCall{Name: "shell", Title: "intern_reply"}, false},
+		{acpToolCall{Title: "Run mcp_intern_intern_status"}, false},
 		{acpToolCall{Title: "intern_x; echo hi", Kind: "execute"}, false},
 		{acpToolCall{Title: "intern_reply; echo hi"}, false},
 		{acpToolCall{Name: "execute", Title: "execute"}, false},
@@ -69,6 +96,82 @@ func TestSessionSettingCall(t *testing.T) {
 	}
 	if _, _, err := sessionSettingCall(modes, "model", "a/b"); err == nil {
 		t.Fatal("expected an error when the agent offers no model setting")
+	}
+	if method, _, err := sessionSettingCall(acpSessionState{SessionID: "s"}, "mode", "none"); err != nil || method != "" {
+		t.Fatalf("mode=none should skip setting mode: %s %v", method, err)
+	}
+	if method, _, err := sessionSettingCall(options, "mode", "NONE"); err != nil || method != "" {
+		t.Fatalf("mode=NONE should skip setting mode: %s %v", method, err)
+	}
+}
+
+func TestConfigDefaultsToAGY(t *testing.T) {
+	t.Setenv("INTERN_ACP_COMMAND", "")
+	t.Setenv("INTERN_ACP_MODE", "")
+	t.Setenv("INTERN_ACP_MODEL", "")
+	t.Setenv("INTERN_ACP_THOUGHT_LEVEL", "")
+
+	cfg, err := loadConfig(t.TempDir()+"/missing.json", Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.ACPCommand) != 2 || cfg.ACPCommand[0] != "agy" || cfg.ACPCommand[1] != "acp" {
+		t.Fatalf("default ACPCommand = %v, want [agy acp]", cfg.ACPCommand)
+	}
+	if cfg.ACPMode != "auto" {
+		t.Fatalf("default ACPMode = %q, want %q", cfg.ACPMode, "auto")
+	}
+
+	override, err := loadConfig(t.TempDir()+"/missing.json", Config{
+		ACPCommand: []string{"opencode", "acp"},
+		ACPMode:    "none",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(override.ACPCommand) != 2 || override.ACPCommand[0] != "opencode" {
+		t.Fatalf("override ACPCommand = %v", override.ACPCommand)
+	}
+	if override.ACPMode != "none" {
+		t.Fatalf("override ACPMode = %q, want %q", override.ACPMode, "none")
+	}
+}
+
+func TestAntigravityDetectionAndSessionMeta(t *testing.T) {
+	var agyCaps acpCapabilities
+	if err := json.Unmarshal([]byte(`{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}`), &agyCaps); err != nil {
+		t.Fatal(err)
+	}
+	agyConn := &acpConn{
+		command:   []string{"/usr/local/bin/agy", "acp"},
+		agentInfo: acpAgentInfo{Name: "Antigravity ACP Server", Version: "1.6.6"},
+		caps:      agyCaps,
+	}
+	if !agyConn.isAntigravity() || !agyConn.usesAntigravitySystemPrompt() {
+		t.Fatal("expected AGY detection and systemPrompt.append support")
+	}
+	for _, method := range []string{"session/new", "session/resume"} {
+		meta := agyConn.sessionMeta(method)
+		ag, _ := meta["antigravity"].(map[string]any)
+		eager, _ := ag["eagerMcpServers"].([]string)
+		sp, _ := ag["systemPrompt"].(map[string]any)
+		if len(eager) != 1 || eager[0] != "intern" || sp["append"] != internInstructions {
+			t.Fatalf("%s meta = %#v", method, meta)
+		}
+	}
+	if meta := agyConn.sessionMeta("session/load"); meta != nil {
+		t.Fatalf("session/load should not get _meta, got %#v", meta)
+	}
+
+	plainConn := &acpConn{
+		command:   []string{"opencode", "acp"},
+		agentInfo: acpAgentInfo{Name: "OpenCode", Version: "2.5.1"},
+	}
+	if plainConn.isAntigravity() || plainConn.usesAntigravitySystemPrompt() {
+		t.Fatal("non-AGY harness should not be detected as Antigravity")
+	}
+	if meta := plainConn.sessionMeta("session/new"); meta != nil {
+		t.Fatalf("non-AGY session/new should not get _meta, got %#v", meta)
 	}
 }
 

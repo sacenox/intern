@@ -2,7 +2,7 @@
 
 `irvc` bridge and ACP runner for coding agents.
 
-`intern daemon` connects to `irvc` over WebSocket, drives a single long-lived ACP subprocess (default `opencode acp`) with per-thread sessions, attaches `intern mcp` to each session, and enforces chat behavior deterministically.
+`intern daemon` connects to `irvc` over WebSocket, drives a single long-lived ACP subprocess (default `agy acp`; other ACP agents such as `opencode acp` are supported via `acp_command`) with per-thread sessions, attaches `intern mcp` to each session, and enforces chat behavior deterministically.
 
 ## Architecture
 
@@ -11,8 +11,8 @@
   - `channels.json`: per-channel `lastSeenId`, `lastSeenAt`, and active thread reply tracking.
   - `sessions.json`: per-thread ACP session mappings (`<channelId>:<threadRootId>` for thread replies, `<channelId>:<messageId>` for new top-level DMs and mentions).
   - Events for the same thread run sequentially while distinct threads run concurrently. Already-loaded sessions are reused directly; saved sessions not yet loaded in the ACP process use `session/resume` or `session/load`, whichever the agent advertises (falling back to `session/new`). Idle non-busy sessions are closed once past `session_idle_ttl_sec`, checked at that interval or every 5 minutes, whichever is shorter.
-  - Permission requests from ACP are approved when the tool name is exactly an `intern` MCP tool and denied otherwise (no interactive approval handler). Grant other tools in the agent's own configuration.
-- **`intern mcp`** runs the stdio JSON-RPC MCP server attached automatically by `intern daemon` to each ACP session. Every session gets the same server definition, because agents may share one MCP server between sessions in a directory (`opencode` does) and replace it when the definition changes. The daemon puts `turn=<channelId>:<messageId>` in each `EVENT` header, the agent passes it as the `turn` argument, and the daemon rejects calls whose turn is not active. Run one daemon per `repos_dir` for the same reason.
+  - Permission requests from ACP are approved only for `intern` MCP tools (exact tool name match, including `agy`'s `mcp_intern_*` and `call_mcp_tool` for the `intern` server) and denied otherwise (no interactive approval handler). Grant other tools in the agent's own configuration or mode (default `acp_mode: "auto"` for `agy`).
+- **`intern mcp`** runs the stdio JSON-RPC MCP server attached automatically by `intern daemon` to each ACP session. Every session gets the same server definition so agents that share one MCP server between sessions in a directory (such as `opencode`) work cleanly too. The daemon puts `turn=<channelId>:<messageId>` in each `EVENT` header, the agent passes it as the `turn` argument, and the daemon rejects calls whose turn is not active. Run one daemon per `repos_dir` for the same reason.
 - **`intern status`** queries the daemon Unix socket and prints connection state, bot identity, `repos_dir`, allowlists, queue counts (`totalEvents`, `unreadEvents`, `cursor`), active session count, and `lastError` as JSON.
 
 ## MCP tools
@@ -33,7 +33,7 @@ Optional `channel_id` and `message_id` parameters default to the active turn's c
 ## Deterministic behavior
 
 - **Pickup and typing:** `intern daemon` immediately toggles `👍` on the triggering message when a turn starts and sends typing indicators every 4 seconds until the turn finishes.
-- **Prompt context:** Fresh sessions start with an `INSTRUCTIONS` block holding the chat contract. Each turn sends an `EVENT` header and body, followed by a `CONTEXT ... END CONTEXT` block when additional context exists. Fresh sessions get a bounded window of up to 15 recent top-level messages and up to 5 most recently active threads (plus the triggering thread); resumed sessions get unread messages and active thread replies since `channels.json`'s `lastSeenId` (up to `context_max_messages`).
+- **Prompt context:** When driving `agy acp`, `intern` attaches `_meta.antigravity` (`eagerMcpServers: ["intern"]` and `systemPrompt.append`) on `session/new` and `session/resume`; for other ACP agents, fresh sessions start with an `INSTRUCTIONS` block holding the chat contract. Each turn sends an `EVENT` header and body, followed by a `CONTEXT ... END CONTEXT` block when additional context exists. Fresh sessions get a bounded window of up to 15 recent top-level messages and up to 5 most recently active threads (plus the triggering thread); resumed sessions get unread messages and active thread replies since `channels.json`'s `lastSeenId` (up to `context_max_messages`).
 - **Threading and quoting:** Replies and uploads inside an existing thread stay locked to that thread. Top-level channel mentions always thread under the requesting message. Top-level DMs reply inline by default, adding `reply_to` only when newer messages arrived in the DM after the triggering message; passing `mode: "thread"` opens a work thread on the requesting message and keeps subsequent calls in that turn in the thread. Replies and uploads also mark the channel read and advance `channels.json`.
 - **No silent drops:** If a turn finishes without calling `intern_reply`, `intern_upload`, or `intern_react`, `intern daemon` posts the agent's final message through the reply path. If the turn fails, is cancelled by a denied permission, or produces no text, the daemon posts a failure notice (without agent error details in shared channels). Repeating an identical reply within a turn posts it once. If guardrails block that fallback reply, the daemon prompts the session once to rewrite it and call `intern_reply`.
 - **Privacy and secret guardrails:** Outbound reply bodies and upload captions are checked before sending. The configured `INTERN_IRVC_TOKEN` and common secret token patterns (`irvc_`, `ghp_`, `github_pat_`, `AIza`, `sk-`) are blocked everywhere. In `scope=shared` channels (default for all non-DM channels; DMs default to `private`), `repos_dir`, the user's home directory, `/home/<user>` or `/users/<user>` paths, and the local hostname (when at least 5 characters and not `localhost`) are rejected with an error so the agent rewrites cleanly.
@@ -98,10 +98,10 @@ Precedence is CLI flag, then `$INTERN_*` environment variable, then the config f
 | `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | none | Allowed channel names, IDs, or `*` globs (comma-separated in env); defaults to empty (fail-closed) |
 | `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | none | Allowed DM usernames or `*` globs (comma-separated in env); defaults to empty (fail-closed) |
 | `channel_scopes` | none | none | Map of channel ID or name to `private` or `shared` (defaults: `private` for DMs, `shared` for channels) |
-| `acp_command` | `INTERN_ACP_COMMAND` | `--acp-cmd` (`daemon`) | ACP server command (JSON string array in config, whitespace-separated in env/flag; default `["opencode", "acp"]`) |
-| `acp_model` | `INTERN_ACP_MODEL` | `--model` (`daemon`) | Optional model ID, applied through the agent's `model` session config option (`opencode models` lists values for `opencode`) |
-| `acp_thought_level` | `INTERN_ACP_THOUGHT_LEVEL` | `--thought-level` (`daemon`) | Optional reasoning effort, applied through the agent's `thought_level` session config option (e.g. `low`, `medium`, `high`, `xhigh` for `opencode`) |
-| `acp_mode` | `INTERN_ACP_MODE` | `--mode` (`daemon`) | Optional agent mode, applied through the agent's `mode` session config option or `session/set_mode` (`build` or `plan` for `opencode`; defaults to the agent's own) |
+| `acp_command` | `INTERN_ACP_COMMAND` | `--acp-cmd` (`daemon`) | ACP server command (JSON string array in config, whitespace-separated in env/flag; default `["agy", "acp"]`; supports other ACP agents such as `["opencode", "acp"]`) |
+| `acp_model` | `INTERN_ACP_MODEL` | `--model` (`daemon`) | Optional model ID, applied through the agent's `model` session config option (e.g. `gemini-4-neon` for `agy`; `opencode models` lists values for `opencode`) |
+| `acp_thought_level` | `INTERN_ACP_THOUGHT_LEVEL` | `--thought-level` (`daemon`) | Optional reasoning effort, applied through the agent's `thought_level` session config option (e.g. `low`, `medium`, `high`, `xhigh`) |
+| `acp_mode` | `INTERN_ACP_MODE` | `--mode` (`daemon`) | Agent mode, applied through the agent's `mode` session config option or `session/set_mode` (default `auto` for `agy`; use `none` to leave a non-AGY agent's own default mode, or pass an explicit mode such as `plan` or `build`) |
 | `session_idle_ttl_sec` | `INTERN_SESSION_IDLE_TTL_SEC` | none | Seconds before idle ACP sessions are closed (default `3600`) |
 | `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages returned by `intern_catchup` when a channel has no cursor (default `50`) |
 | `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up and default `intern_history` limit with `since` (default `200`) |
@@ -114,7 +114,7 @@ make check  # gofmt check, go vet, go test -race
 make build  # build ./intern
 make test   # go test ./...
 make fmt    # gofmt -w .
-make verify # end to end with a real irvc and opencode in a throwaway HOME
+make verify # end to end with a real irvc and agy acp (or another ACP agent via --acp-cmd) in a throwaway HOME
 ```
 
-`make verify` needs a built `../irvc/irvc`, `opencode`, and `OPENCODE_API_KEY`. Pass options with `make verify ARGS="routing --model <id> --keep"`.
+`make verify` needs a built `../irvc/irvc` and an authenticated `agy` (or another ACP harness via `--acp-cmd`). Pass options with `make verify ARGS="routing --model gemini-4-neon --keep"` (or `ARGS="--acp-cmd 'opencode acp' --mode none --model <id>"`).

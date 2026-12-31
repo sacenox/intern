@@ -62,9 +62,16 @@ type acpOption struct {
 }
 
 type acpToolCall struct {
-	Name  string `json:"name"`
-	Title string `json:"title"`
-	Kind  string `json:"kind"`
+	Name     string          `json:"name"`
+	Title    string          `json:"title"`
+	Kind     string          `json:"kind"`
+	Args     map[string]any  `json:"args,omitempty"`
+	RawInput json.RawMessage `json:"rawInput,omitempty"`
+}
+
+type acpAgentInfo struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
 }
 
 type acpCapabilities struct {
@@ -73,6 +80,13 @@ type acpCapabilities struct {
 		Resume *struct{} `json:"resume"`
 		Close  *struct{} `json:"close"`
 	} `json:"sessionCapabilities"`
+	Meta struct {
+		Antigravity *struct {
+			SystemPrompt *struct {
+				Append bool `json:"append"`
+			} `json:"systemPrompt"`
+		} `json:"antigravity"`
+	} `json:"_meta"`
 }
 
 type acpConfigOption struct {
@@ -129,6 +143,7 @@ func (e agentError) Error() string {
 
 type acpConn struct {
 	cmd       *exec.Cmd
+	command   []string
 	stdin     io.WriteCloser
 	writeMu   sync.Mutex
 	nextID    atomic.Int64
@@ -140,6 +155,7 @@ type acpConn struct {
 	onRequest func(acpMessage)
 	onNotify  func(acpMessage)
 	caps      acpCapabilities
+	agentInfo acpAgentInfo
 }
 
 func startACPConn(
@@ -172,6 +188,7 @@ func startACPConn(
 	}
 	c := &acpConn{
 		cmd:       cmd,
+		command:   slices.Clone(command),
 		stdin:     stdin,
 		pending:   map[string]chan acpMessage{},
 		done:      make(chan struct{}),
@@ -791,6 +808,7 @@ func (m *acpManager) ensureConn(ctx context.Context) (*acpConn, error) {
 	var res struct {
 		ProtocolVersion   int             `json:"protocolVersion"`
 		AgentCapabilities acpCapabilities `json:"agentCapabilities"`
+		AgentInfo         acpAgentInfo    `json:"agentInfo"`
 	}
 	if err := json.Unmarshal(raw, &res); err != nil {
 		conn.close()
@@ -801,6 +819,7 @@ func (m *acpManager) ensureConn(ctx context.Context) (*acpConn, error) {
 		return nil, fmt.Errorf("acp agent speaks protocol version %d; intern supports version 1", res.ProtocolVersion)
 	}
 	conn.caps = res.AgentCapabilities
+	conn.agentInfo = res.AgentInfo
 	m.conn = conn
 	return conn, nil
 }
@@ -879,6 +898,46 @@ func (c *acpConn) restoreMethod() string {
 	return ""
 }
 
+func (c *acpConn) isAntigravity() bool {
+	if c == nil {
+		return false
+	}
+	if c.caps.Meta.Antigravity != nil {
+		return true
+	}
+	if strings.Contains(strings.ToLower(c.agentInfo.Name), "antigravity") {
+		return true
+	}
+	return len(c.command) > 0 && strings.EqualFold(filepath.Base(c.command[0]), "agy")
+}
+
+func (c *acpConn) usesAntigravitySystemPrompt() bool {
+	if !c.isAntigravity() {
+		return false
+	}
+	if ag := c.caps.Meta.Antigravity; ag != nil && ag.SystemPrompt != nil {
+		return ag.SystemPrompt.Append
+	}
+	return true
+}
+
+func (c *acpConn) sessionMeta(method string) map[string]any {
+	if !c.isAntigravity() || (method != "session/new" && method != "session/resume") {
+		return nil
+	}
+	agMeta := map[string]any{
+		"eagerMcpServers": []string{"intern"},
+	}
+	if c.usesAntigravitySystemPrompt() {
+		agMeta["systemPrompt"] = map[string]any{
+			"append": internInstructions,
+		}
+	}
+	return map[string]any{
+		"antigravity": agMeta,
+	}
+}
+
 func (m *acpManager) openSession(ctx context.Context, conn *acpConn, method, sessionID string) (acpSessionState, error) {
 	params := map[string]any{
 		"cwd":        m.cwd,
@@ -886,6 +945,9 @@ func (m *acpManager) openSession(ctx context.Context, conn *acpConn, method, ses
 	}
 	if sessionID != "" {
 		params["sessionId"] = sessionID
+	}
+	if meta := conn.sessionMeta(method); meta != nil {
+		params["_meta"] = meta
 	}
 	callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
 	defer cancel()
@@ -952,6 +1014,9 @@ func (m *acpManager) configureSession(ctx context.Context, conn *acpConn, state 
 }
 
 func sessionSettingCall(state acpSessionState, category, value string) (method string, params map[string]any, err error) {
+	if category == "mode" && strings.EqualFold(value, "none") {
+		return "", nil, nil
+	}
 	for _, opt := range state.ConfigOptions {
 		if opt.Category != category && opt.ID != category {
 			continue
@@ -1015,7 +1080,7 @@ func (m *acpManager) runTurn(ctx context.Context, turn *activeTurn, retry bool) 
 		m.turnsMu.Unlock()
 	}()
 
-	text := m.buildPrompt(ev, fresh)
+	text := m.buildPrompt(ev, fresh, fresh && !conn.usesAntigravitySystemPrompt())
 	if retry {
 		text += "\nThis EVENT is a retry after intern restarted. Finish it without repeating messages you already sent.\n"
 	}
@@ -1094,9 +1159,9 @@ func (m *acpManager) typingLoop(ctx context.Context, channelID int64) {
 
 const freshSessionRecentLimit = 15
 
-func (m *acpManager) buildPrompt(ev QueueEvent, isFresh bool) string {
+func (m *acpManager) buildPrompt(ev QueueEvent, isFresh, includeInstructions bool) string {
 	var b strings.Builder
-	if isFresh {
+	if includeInstructions {
 		b.WriteString("INSTRUCTIONS\n" + internInstructions + "\nEND INSTRUCTIONS\n\n")
 	}
 	b.WriteString(formatEventHeader(ev))
@@ -1257,16 +1322,63 @@ func (tc acpToolCall) label() string {
 	return "an unnamed tool"
 }
 
+func isKnownInternTool(name string) bool {
+	return slices.ContainsFunc(mcpTools, func(t mcpTool) bool { return t.Name == name })
+}
+
+func isInternServerName(server string) bool {
+	server = strings.TrimSpace(server)
+	if strings.EqualFold(server, "intern") {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(strings.ToLower(server), "intern_"); ok && len(rest) >= 4 {
+		for _, r := range rest {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isInternCallMCPTool(tc acpToolCall) bool {
+	if tc.Name != "call_mcp_tool" {
+		return false
+	}
+	checkMap := func(m map[string]any) bool {
+		srv, _ := m["ServerName"].(string)
+		if !isInternServerName(srv) {
+			return false
+		}
+		tool, _ := m["ToolName"].(string)
+		return isKnownInternTool(strings.TrimSpace(tool))
+	}
+	if len(tc.Args) > 0 && checkMap(tc.Args) {
+		return true
+	}
+	if len(tc.RawInput) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(tc.RawInput, &raw) == nil && checkMap(raw) {
+			return true
+		}
+	}
+	return false
+}
+
 func isInternTool(tc acpToolCall) bool {
+	if isInternCallMCPTool(tc) {
+		return true
+	}
 	name := tc.Name
 	if name == "" {
 		name = tc.Title
 	}
-	for _, prefix := range []string{"mcp__intern__", "intern/", "intern_intern_"} {
+	for _, prefix := range []string{"mcp__intern__", "mcp_intern_", "intern/", "intern_intern_"} {
 		if rest, ok := strings.CutPrefix(name, prefix); ok {
 			name = "intern_" + strings.TrimPrefix(rest, "intern_")
 			break
 		}
 	}
-	return slices.ContainsFunc(mcpTools, func(t mcpTool) bool { return t.Name == name })
+	return isKnownInternTool(name)
 }

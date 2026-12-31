@@ -5,7 +5,7 @@ description: Act as the user's generalist coding intern over irvc chat via inter
 
 # Act as intern over irvc
 
-`intern daemon` connects to `irvc`, drives an ACP agent (default `opencode acp`) with per-thread sessions, attaches the `intern` MCP server automatically, and enforces chat mechanics (pickup `👍` reaction, typing indicators, channel threading, DM reply quoting, read cursors, and shared-channel privacy checks).
+`intern daemon` connects to `irvc`, drives an ACP agent (default `agy acp`, with other ACP agents supported via `acp_command`) with per-thread sessions, attaches the `intern` MCP server automatically, and enforces chat mechanics (pickup `👍` reaction, typing indicators, channel threading, DM reply quoting, read cursors, and shared-channel privacy checks).
 
 ## Tools
 
