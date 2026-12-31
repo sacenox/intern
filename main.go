@@ -24,7 +24,7 @@ Global flags:
   --irvc-url URL      irvc server URL (env: INTERN_IRVC_URL)
   --repos-dir PATH    root folder holding repositories (env: INTERN_REPOS_DIR)
   --socket PATH       daemon Unix socket path (env: INTERN_SOCKET)
-  --state-dir PATH    state directory for queue, cursors, and sessions (env: INTERN_STATE_DIR)
+  --state-dir PATH    state directory for intern.db, spaces, worktrees, and scratch (env: INTERN_STATE_DIR)
 
 Environment:
   INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)

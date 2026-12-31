@@ -145,4 +145,17 @@ func TestHabitatManagerWorktreeScratchFilesAndCleanup(t *testing.T) {
 	if err := hm.CleanupHabitat("demo", repoPath); err == nil {
 		t.Fatal("expected cleanup of repo outside state_dir refused")
 	}
+
+	// Reject a non-git subdirectory under repos_dir even when repos_dir itself is inside a parent git repo.
+	parentGitDir := t.TempDir()
+	initTestGitRepo(t, parentGitDir)
+	nestedReposDir := filepath.Join(parentGitDir, "repos")
+	nonGitSub := filepath.Join(nestedReposDir, "plain-folder")
+	if err := os.MkdirAll(nonGitSub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hmNested := newHabitatManager(stateDir, nestedReposDir, sm)
+	if _, err := hmNested.ValidateProjectRepo("plain-folder"); err == nil {
+		t.Fatal("expected non-git subdirectory inside a parent git repo to be rejected")
+	}
 }

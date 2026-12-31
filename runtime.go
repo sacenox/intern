@@ -228,18 +228,27 @@ func (rt *Runtime) Close() {
 	// Mark closed first so no new actors or ACP subprocesses can be registered during shutdown.
 	rt.mu.Lock()
 	rt.closed = true
+	var cancels []context.CancelFunc
 	for _, wt := range rt.activeWorkerTurns {
 		if wt.cancel != nil {
-			wt.cancel()
+			cancels = append(cancels, wt.cancel)
 		}
 	}
+	var activeProcs []*acpAgentProc
 	for _, p := range rt.spaceProcs {
-		p.CancelActive()
+		activeProcs = append(activeProcs, p)
 	}
 	for _, p := range rt.workerProcs {
-		p.CancelActive()
+		activeProcs = append(activeProcs, p)
 	}
 	rt.mu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, p := range activeProcs {
+		p.CancelActive()
+	}
 
 	done := make(chan struct{})
 	go func() {
@@ -1215,7 +1224,7 @@ func (rt *Runtime) SendWorker(spaceID string, turn *spaceTurn, workerID, message
 	if err != nil {
 		return WorkerRecord{}, err
 	}
-	updated, _, err := rt.store.EnqueueWorkerSendAndEnroll(workerID, message, copied)
+	updated, _, err := rt.store.EnqueueWorkerSendAndEnroll(workerID, message, copied, rt.daemon.cfg.MaxConcurrentWorkers)
 	if err != nil {
 		return WorkerRecord{}, err
 	}
@@ -1295,15 +1304,20 @@ func (rt *Runtime) ArchiveWorker(spaceID string, turn *spaceTurn, workerID strin
 		return WorkerRecord{}, err
 	}
 
+	var evictCh chan struct{}
 	rt.mu.Lock()
 	proc := rt.workerProcs[workerID]
 	delete(rt.workerProcs, workerID)
 	delete(rt.workerRunning, workerID)
 	delete(rt.workerWake, workerID)
+	evictCh = rt.evictingWorkers[workerID]
 	rt.mu.Unlock()
 	if proc != nil {
 		rt.daemon.revokeMCPToken(proc.mcpToken)
 		proc.Close()
+	}
+	if evictCh != nil {
+		<-evictCh
 	}
 
 	if err := rt.habitats.CleanupHabitat(archived.Project, archived.WorktreePath); err != nil {

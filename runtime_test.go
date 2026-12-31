@@ -349,4 +349,16 @@ func TestHandleReactCrossChannelAndUploadFilenameGuardrail(t *testing.T) {
 	if turn.didDispatchWork() {
 		t.Fatal("StopWorker must not set dispatchedWork on the Space turn")
 	}
+
+	// Active MCP bearer tokens must be blocked from outbound replies in both shared and private channels.
+	dmSp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 55, Type: "dm", Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.checkContent(sp.ChannelID, "leaked token "+tok); err == nil {
+		t.Fatal("expected active MCP token blocked in shared channel")
+	}
+	if err := d.checkContent(dmSp.ChannelID, "leaked token "+tok); err == nil {
+		t.Fatal("expected active MCP token blocked even in private DM")
+	}
 }

@@ -46,6 +46,8 @@ func TestIsRoleMCPToolRejectsLookalikes(t *testing.T) {
 		{acpToolCall{Name: "shell", Title: "intern_reply"}, false},
 		{acpToolCall{Title: "Run mcp_intern_intern_status"}, false},
 		{acpToolCall{Title: "intern_x; echo hi", Kind: "execute"}, false},
+		{acpToolCall{Title: "intern_reply", Kind: "execute"}, false},
+		{acpToolCall{Name: "intern_reply", Kind: "execute"}, false},
 		{acpToolCall{Title: "intern_reply; echo hi"}, false},
 		{acpToolCall{Name: "execute", Title: "execute"}, false},
 		{acpToolCall{}, false},
@@ -220,6 +222,16 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 	if err := os.Symlink(filepath.Join(spaceDir, "AGENTS.md"), filepath.Join(spaceDir, "agents-link.md")); err != nil {
 		t.Fatal(err)
 	}
+	nestedOutside := filepath.Join(outsideDir, "nested")
+	if err := os.MkdirAll(nestedOutside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(spaceDir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(nestedOutside, filepath.Join(spaceDir, "sub", "link")); err != nil {
+		t.Fatal(err)
+	}
 
 	// Coordinator allowed tools: intern_*, worker_*, space_*, and file ops inside spaceDir (not AGENTS.md).
 	coordCases := []struct {
@@ -240,6 +252,38 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/agents-link.md"}}, false, false},
 		// New file inside symlinked directory escaping spaceDir must be rejected.
 		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/escape-dir/newfile.txt"}}, false, false},
+		// Symlink + ".." lexical collapse bypass must be rejected (POSIX resolves symlink before "..").
+		{acpToolCall{Name: "read_file", Args: map[string]any{"Path": "sub/link/../../outside.txt"}}, false, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/sub/link/../escape.txt"}}, false, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": "files/nonexistent/../../outside.txt"}}, false, false},
+		// Writing to spaceDir root itself is rejected while listing "." is allowed.
+		{acpToolCall{Name: "list_dir", Args: map[string]any{"DirectoryPath": "."}}, true, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": "."}}, false, false},
+		// edit_file Target text content (e.g. "/api/v1" or "AGENTS.md") must NOT be treated as a path.
+		{acpToolCall{
+			Name: "edit_file",
+			Args: map[string]any{
+				"Path":        spaceDir + "/MEMORY.md",
+				"Target":      "/api/v1/users\nAGENTS.md",
+				"Replacement": "updated",
+			},
+		}, true, false},
+		// write_to_file boolean flags like EmptyFile must not trigger path-type rejection.
+		{acpToolCall{
+			Name: "write_to_file",
+			Args: map[string]any{
+				"TargetFile": spaceDir + "/MEMORY.md",
+				"EmptyFile":  false,
+			},
+		}, true, false},
+		// Nested path-like key pointing outside must be rejected.
+		{acpToolCall{
+			Name: "write_file",
+			Args: map[string]any{
+				"Path":    spaceDir + "/MEMORY.md",
+				"options": map[string]any{"target_file": outsideDir + "/nested-pwn.txt"},
+			},
+		}, false, false},
 		// Multi-key bypass: benign Path in Args + escaping target_file in RawInput must be rejected.
 		{acpToolCall{
 			Name:     "write_file",

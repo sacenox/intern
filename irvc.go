@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -197,11 +198,18 @@ func (c *IrvcClient) MarkRead(channelID int64) error {
 }
 
 func (c *IrvcClient) Upload(filePath string) (string, error) {
-	f, err := os.Open(filePath)
+	f, err := os.OpenFile(filePath, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("upload path %q is not a regular file", filepath.Base(filePath))
+	}
 
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)

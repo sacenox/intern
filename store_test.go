@@ -162,7 +162,7 @@ func TestStoreParallelWorkersWaitBatchingAndMessages(t *testing.T) {
 	if _, _, err := st.ArchiveWorker(w1.ID); err != nil {
 		t.Fatalf("ArchiveWorker w1: %v", err)
 	}
-	if _, _, err := st.EnqueueWorkerSendAndEnroll(w1.ID, "more", nil); err == nil {
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w1.ID, "more", nil, 6); err == nil {
 		t.Fatal("expected error sending to archived worker")
 	}
 }
@@ -189,7 +189,7 @@ func TestStoreWorkerQuestionAndArchiveGuard(t *testing.T) {
 		t.Fatalf("worker question must wake space urgently: woke=%v err=%v", woke, err)
 	}
 	// worker_send must be rejected while waiting_answer.
-	if _, _, err := st.EnqueueWorkerSendAndEnroll(w.ID, "ignored", nil); err == nil || !strings.Contains(err.Error(), "worker_answer") {
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w.ID, "ignored", nil, 6); err == nil || !strings.Contains(err.Error(), "worker_answer") {
 		t.Fatalf("expected worker_send rejected while waiting_answer, got %v", err)
 	}
 	// Archive must refuse while waiting_answer.
@@ -224,7 +224,7 @@ func TestStoreQueuedWorkerSendDeferredWaitAndUnenrolledFailures(t *testing.T) {
 		t.Fatalf("claim turn 1: %+v %v", b1, err)
 	}
 	// Queue a second message while turn 1 is still running.
-	if _, _, err := st.EnqueueWorkerSendAndEnroll(w.ID, "turn 2", nil); err != nil {
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w.ID, "turn 2", nil, 6); err != nil {
 		t.Fatal(err)
 	}
 	// Completing turn 1 must NOT transition to idle or wake Space while turn 2 is waiting!
@@ -291,5 +291,76 @@ func TestStoreStopIdleWorkerAndCompareClearSession(t *testing.T) {
 	stopped, woke2, err := st.StopIdleOrWaitingWorker(w2.ID)
 	if err != nil || !woke2 || stopped.State != WorkerStateStopped {
 		t.Fatalf("StopIdleOrWaitingWorker should wake Space for buffered w1: state=%s woke=%v err=%v", stopped.State, woke2, err)
+	}
+}
+
+func TestStoreQueuedSendRespectsWaitingAnswerStopAndConcurrencyCap(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sp, _ := st.UpsertSpace(62, "dev", false, "shared")
+
+	// 1. Queued worker_send during a running turn must NOT run while worker is waiting_answer.
+	w1, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "ask-with-queued"}, "turn 1", nil, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := st.ClaimNextTurn(TargetWorker, w1.ID)
+	if err != nil || len(b1) != 1 {
+		t.Fatalf("claim w1 turn 1: %+v %v", b1, err)
+	}
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w1.ID, "queued follow-up", nil, 2); err != nil {
+		t.Fatal(err)
+	}
+	woke, _, err := st.CompleteWorkerTurn(w1.ID, []int64{b1[0].ID}, WorkerStateWaitingAnswer, "", "need choice", "", &PendingQuestion{
+		ID:       "q-99",
+		Question: "A or B?",
+	})
+	if err != nil || !woke {
+		t.Fatalf("expected waiting_answer wake: woke=%v err=%v", woke, err)
+	}
+	// ClaimNextTurn must return empty until worker_answer arrives.
+	if claimed, err := st.ClaimNextTurn(TargetWorker, w1.ID); err != nil || len(claimed) != 0 {
+		t.Fatalf("expected waiting_answer worker not to claim queued worker_message, got %+v (%v)", claimed, err)
+	}
+	// Once answered, both the queued follow-up and the answer are claimable together.
+	if _, _, err := st.AnswerWorkerAndEnroll(w1.ID, "q-99", "A"); err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := st.ClaimNextTurn(TargetWorker, w1.ID)
+	if err != nil || len(claimed) != 2 {
+		t.Fatalf("expected answer + queued message claimed after AnswerWorkerAndEnroll, got %+v (%v)", claimed, err)
+	}
+
+	// 2. Stopping an active turn withdraws queued follow-ups so the worker stays stopped.
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w1.ID, "should be withdrawn", nil, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CompleteWorkerTurn(w1.ID, []int64{claimed[0].ID, claimed[1].ID}, WorkerStateStopped, "", "Stopped.", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	if afterStop, err := st.ClaimNextTurn(TargetWorker, w1.ID); err != nil || len(afterStop) != 0 {
+		t.Fatalf("stopped worker must not resurrect on queued message: %+v (%v)", afterStop, err)
+	}
+
+	// 3. Reactivating a stopped/idle worker via worker_send enforces maxConcurrent cap,
+	// while sending to an already-running worker is still allowed.
+	w2, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "active-1"}, "go", nil, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "active-2"}, "go", nil, 2); err != nil {
+		t.Fatal(err)
+	}
+	// Cap is 2 and 2 workers are active; reactivating stopped w1 must fail.
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w1.ID, "overflow", nil, 2); err == nil || !strings.Contains(err.Error(), "concurrency cap") {
+		t.Fatalf("expected concurrency cap error reactivating stopped worker, got %v", err)
+	}
+	// Sending a follow-up to already-running w2 still succeeds.
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w2.ID, "more for running", nil, 2); err != nil {
+		t.Fatalf("expected follow-up to already-running worker allowed at cap, got %v", err)
 	}
 }

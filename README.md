@@ -32,7 +32,7 @@
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
 | `intern_reply` | `body`, `turn?`, `mode?`, `thread_root_id?`, `reply_to?`, `channel_id?` | Post Markdown to this Space's `irvc` channel/DM and mark it read |
-| `intern_upload` | `path`, `turn?`, `caption?`, `mode?`, `thread_root_id?`, `reply_to?`, `channel_id?` | Upload media from Space `files/` (or absolute path) with optional caption |
+| `intern_upload` | `path`, `turn?`, `caption?`, `mode?`, `thread_root_id?`, `reply_to?`, `channel_id?` | Upload a relative symlink-free file from Space `files/` with optional caption |
 | `intern_react` | `reaction`, `turn?`, `message_id?` | Toggle a Unicode emoji, `:custom:` name, or alias (`+1`, `-1`, `heart`, `laugh`) |
 | `intern_catchup` | `turn?`, `since?`, `limit?`, `peek?` | Read unread messages and active thread replies since the stored cursor |
 | `intern_history` | `turn?`, `limit?`, `before?`, `since?` | Read recent channel or DM messages |
@@ -65,7 +65,7 @@
 - **Pickup and typing:** `intern daemon` immediately toggles `👍` on each triggering IRVC message and sends typing indicators every 4 seconds during user-triggered turns.
 - **AGY-first wiring:** When driving `agy acp`, `intern` attaches `_meta.antigravity` (`eagerMcpServers: ["intern"]` and `systemPrompt.append`) on `session/new` and `session/resume`; for non-AGY ACP agents, fresh sessions receive an `INSTRUCTIONS` block.
 - **Threading and quoting:** Channel replies always thread under the requesting message (or stay inside an existing thread). Top-level DMs reply inline by default (`mode: "thread"` opens a work thread). Autonomous worker wakeups inherit the originating worker's IRVC thread automatically and also accept explicit `thread_root_id` / `reply_to`.
-- **Privacy and secret guardrails:** Outbound replies and upload captions block `INTERN_IRVC_TOKEN` and common secret token patterns everywhere. In `scope=shared` channels, local machine paths (`repos_dir`, home directories, `/home/<user>`, `/users/<user>`) and local hostnames are rejected so the coordinator rewrites cleanly.
+- **Privacy and secret guardrails:** Outbound replies and upload captions block `INTERN_IRVC_TOKEN`, active per-agent MCP tokens, and common secret token patterns everywhere. In `scope=shared` channels, local machine paths (`repos_dir`, `state_dir`, `socket_path`, home directories, `/home/<user>`, `/users/<user>`) and local hostnames are rejected so the coordinator rewrites cleanly.
 - **Allowlists:** Both `allowed_channels` and `allowed_dm_users` are fail-closed (empty by default).
 
 ## Install & Usage

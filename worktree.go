@@ -84,6 +84,12 @@ func (h *HabitatManager) ValidateProjectRepo(project string) (string, error) {
 	if !st.IsDir() {
 		return "", fmt.Errorf("project %q is not a directory", project)
 	}
+	if _, err := os.Stat(filepath.Join(repoPath, ".git")); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("project %q is not a git repository", project)
+		}
+		return "", fmt.Errorf("stat .git in project %q: %w", project, err)
+	}
 	if _, err := runGit(repoPath, "rev-parse", "--git-dir"); err != nil {
 		return "", fmt.Errorf("project %q is not a git repository: %w", project, err)
 	}
@@ -213,13 +219,17 @@ func (h *HabitatManager) CopySpaceFilesToWorker(spaceID, workerCwd string, files
 	if h.spaces == nil {
 		return nil, errors.New("space manager unavailable")
 	}
-	if err := verifyNoSymlinkComponents(workerCwd, ".space-inputs"); err != nil {
-		// Allow .space-inputs to exist as a real directory.
-		if st, lerr := os.Lstat(filepath.Join(workerCwd, ".space-inputs")); lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
-			return nil, fmt.Errorf(".space-inputs check failed: %w", err)
-		}
+	if err := verifyNoSymlinkComponents(workerCwd, ""); err != nil {
+		return nil, fmt.Errorf("worker directory check failed: %w", err)
 	}
 	inputsRoot := filepath.Join(workerCwd, ".space-inputs")
+	if st, err := os.Lstat(inputsRoot); err == nil {
+		if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return nil, errors.New(".space-inputs is not a real directory")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf(".space-inputs check failed: %w", err)
+	}
 	if err := os.MkdirAll(inputsRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create .space-inputs: %w", err)
 	}

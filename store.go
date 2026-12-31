@@ -288,27 +288,6 @@ func (s *Store) GetSpaceByChannel(channelID int64) (SpaceRecord, bool, error) {
 	return rec, true, nil
 }
 
-func (s *Store) ListSpaces() ([]SpaceRecord, error) {
-	rows, err := s.db.Query(`
-		SELECT space_id, channel_id, channel_name, is_dm, scope, session_id, inputs_rev,
-		       last_seen_id, last_seen_at, active_threads_json, last_used_at, created_at, updated_at
-		FROM spaces ORDER BY created_at, space_id
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []SpaceRecord
-	for rows.Next() {
-		rec, err := scanSpaceRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, rec)
-	}
-	return out, rows.Err()
-}
-
 type rowScanner interface {
 	Scan(dest ...any) error
 }
@@ -541,20 +520,6 @@ func (s *Store) EnqueueInbox(targetKind InboxTargetKind, targetID string, kind I
 	return res.LastInsertId()
 }
 
-func (s *Store) ListWaitingInbox(targetKind InboxTargetKind, targetID string) ([]InboxItem, error) {
-	rows, err := s.db.Query(`
-		SELECT id, target_kind, target_id, kind, status, payload_json, starts_turn, created_at
-		FROM inbox
-		WHERE target_kind = ? AND target_id = ? AND status = ?
-		ORDER BY id ASC
-	`, string(targetKind), targetID, string(InboxStatusWaiting))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanInboxRows(rows)
-}
-
 func scanInboxRows(rows *sql.Rows) ([]InboxItem, error) {
 	var out []InboxItem
 	for rows.Next() {
@@ -595,6 +560,31 @@ func (s *Store) ClaimNextTurn(targetKind InboxTargetKind, targetID string) ([]In
 	rows.Close()
 	if err != nil {
 		return nil, err
+	}
+
+	if targetKind == TargetWorker && len(waiting) > 0 {
+		w, werr := getWorkerTx(tx, targetID)
+		if werr != nil {
+			if errors.Is(werr, sql.ErrNoRows) {
+				return nil, nil
+			}
+			return nil, werr
+		}
+		if w.State == WorkerStateArchived {
+			return nil, nil
+		}
+		if w.State == WorkerStateWaitingAnswer {
+			hasAnswer := false
+			for _, it := range waiting {
+				if it.Kind == InboxKindWorkerAnswer {
+					hasAnswer = true
+					break
+				}
+			}
+			if !hasAnswer {
+				return nil, nil
+			}
+		}
 	}
 
 	dec := DecideNextStep(false, waiting)
@@ -814,7 +804,7 @@ func (s *Store) CreateWorkerAndEnroll(w WorkerRecord, initialPrompt string, file
 	return w, inboxID, nil
 }
 
-func (s *Store) EnqueueWorkerSendAndEnroll(workerID, message string, files []string) (WorkerRecord, int64, error) {
+func (s *Store) EnqueueWorkerSendAndEnroll(workerID, message string, files []string, maxConcurrent int) (WorkerRecord, int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return WorkerRecord{}, 0, err
@@ -834,6 +824,19 @@ func (s *Store) EnqueueWorkerSendAndEnroll(workerID, message string, files []str
 			qid = w.PendingQuestion.ID
 		}
 		return WorkerRecord{}, 0, fmt.Errorf("worker %s is waiting for an answer to question %q; call worker_answer instead of worker_send", workerID, qid)
+	}
+	reactivating := w.State == WorkerStateIdle || w.State == WorkerStateStopped || w.State == WorkerStateFailed
+	if reactivating && maxConcurrent > 0 {
+		var active int
+		if err := tx.QueryRow(`
+			SELECT COUNT(*) FROM workers
+			WHERE space_id = ? AND state IN (?, ?)
+		`, w.SpaceID, string(WorkerStateRunning), string(WorkerStateWaitingAnswer)).Scan(&active); err != nil {
+			return WorkerRecord{}, 0, err
+		}
+		if active >= maxConcurrent {
+			return WorkerRecord{}, 0, fmt.Errorf("concurrency cap reached: %d/%d active workers in this Space", active, maxConcurrent)
+		}
 	}
 	now := time.Now().Unix()
 
@@ -1000,6 +1003,16 @@ func (s *Store) CompleteWorkerTurn(
 
 	for _, id := range handedInboxIDs {
 		if _, err := tx.Exec(`UPDATE inbox SET status = ? WHERE id = ?`, string(InboxStatusHeard), id); err != nil {
+			return false, "", err
+		}
+	}
+
+	if nextState == WorkerStateStopped {
+		// Withdraw any queued follow-up messages so a stopped worker stays stopped.
+		if _, err := tx.Exec(`
+			UPDATE inbox SET status = ?
+			WHERE target_kind = ? AND target_id = ? AND status = ?
+		`, string(InboxStatusWithdrawn), string(TargetWorker), w.ID, string(InboxStatusWaiting)); err != nil {
 			return false, "", err
 		}
 	}
@@ -1330,23 +1343,6 @@ func (s *Store) ListWorkers(spaceID string, includeArchived bool) ([]WorkerRecor
 	}
 	q += ` ORDER BY updated_at DESC, id ASC`
 	rows, err := s.db.Query(q, spaceID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []WorkerRecord
-	for rows.Next() {
-		w, err := scanWorkerRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, w)
-	}
-	return out, rows.Err()
-}
-
-func (s *Store) ListAllWorkersWithSessions() ([]WorkerRecord, error) {
-	rows, err := s.db.Query(workerSelectSQL + ` WHERE session_id != ''`)
 	if err != nil {
 		return nil, err
 	}

@@ -382,6 +382,9 @@ func (p *acpAgentProc) AcquireSession(ctx context.Context, savedSessionID string
 
 	state, err := p.openSession(ctx, conn, "session/new", "")
 	if err != nil {
+		p.conn.close()
+		p.conn = nil
+		p.loaded = false
 		return "", false, false, err
 	}
 	if err := p.configureSession(ctx, conn, state); err != nil {
@@ -620,6 +623,9 @@ func isToolInRole(name string, role MCPRole) bool {
 }
 
 func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
+	if strings.EqualFold(strings.TrimSpace(tc.Kind), "execute") {
+		return false
+	}
 	if tc.Name == "call_mcp_tool" {
 		checkMap := func(m map[string]any) bool {
 			srv, _ := m["ServerName"].(string)
@@ -692,62 +698,73 @@ func isAllowedCoordinatorSpaceFileTool(tc acpToolCall, spaceDir string) bool {
 	agentsPath := filepath.Join(realSpace, "AGENTS.md")
 
 	for _, pathVal := range paths {
-		if strings.ContainsRune(pathVal, 0) {
-			return false
-		}
-		var resolved string
-		if filepath.IsAbs(pathVal) {
-			resolved = filepath.Clean(pathVal)
-		} else {
-			resolved = filepath.Clean(filepath.Join(realSpace, pathVal))
-		}
-		absTarget, err := filepath.Abs(resolved)
-		if err != nil {
-			return false
-		}
-		realTarget, err := resolvePathThroughDeepestAncestor(absTarget)
+		realTarget, err := resolveRawToolPath(realSpace, pathVal)
 		if err != nil {
 			return false
 		}
 		if !isPathWithinDir(realTarget, realSpace) {
 			return false
 		}
-		// Never allow editing AGENTS.md (checked against symlink-resolved path).
-		if isWrite && realTarget == agentsPath {
+		// Never allow editing AGENTS.md (checked against symlink-resolved path) or the Space root itself.
+		if isWrite && (realTarget == agentsPath || realTarget == realSpace) {
 			return false
 		}
 	}
 	return true
 }
 
-// resolvePathThroughDeepestAncestor walks up from absTarget to the deepest existing ancestor,
-// resolves symlinks on that ancestor (failing closed on any non-ENOENT error), and re-appends
-// the non-existent suffix components so newly created files under symlinked dirs cannot escape.
-func resolvePathThroughDeepestAncestor(absTarget string) (string, error) {
-	cur := filepath.Clean(absTarget)
-	var suffix []string
-	for {
-		_, err := os.Lstat(cur)
-		if err == nil {
-			realAncestor, rerr := filepath.EvalSymlinks(cur)
-			if rerr != nil {
-				return "", rerr
-			}
-			for i := len(suffix) - 1; i >= 0; i-- {
-				realAncestor = filepath.Join(realAncestor, suffix[i])
-			}
-			return filepath.Clean(realAncestor), nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", err
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
-		}
-		suffix = append(suffix, filepath.Base(cur))
-		cur = parent
+// resolveRawToolPath resolves pathVal relative to realSpace without lexically collapsing ".."
+// before symlinks are resolved. Every existing component is resolved via EvalSymlinks before
+// any subsequent ".." is applied, and ".." after a non-existent component fails closed.
+func resolveRawToolPath(realSpace, pathVal string) (string, error) {
+	if strings.ContainsRune(pathVal, 0) {
+		return "", errors.New("path contains NUL byte")
 	}
+	if strings.TrimSpace(pathVal) == "" {
+		return "", errors.New("path is empty")
+	}
+	cur := realSpace
+	if filepath.IsAbs(pathVal) {
+		cur = string(filepath.Separator)
+	}
+	parts := strings.FieldsFunc(pathVal, func(r rune) bool {
+		return r == '/' || r == '\\'
+	})
+	var suffix []string
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." {
+			if len(suffix) > 0 {
+				return "", errors.New("cannot traverse .. through non-existent path component")
+			}
+			cur = filepath.Dir(cur)
+			continue
+		}
+		if len(suffix) > 0 {
+			suffix = append(suffix, part)
+			continue
+		}
+		next := filepath.Join(cur, part)
+		_, err := os.Lstat(next)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				suffix = append(suffix, part)
+				continue
+			}
+			return "", err
+		}
+		realNext, err := filepath.EvalSymlinks(next)
+		if err != nil {
+			return "", err
+		}
+		cur = realNext
+	}
+	for _, s := range suffix {
+		cur = filepath.Join(cur, s)
+	}
+	return filepath.Clean(cur), nil
 }
 
 func isPathLikeKey(k string) bool {
@@ -755,20 +772,32 @@ func isPathLikeKey(k string) bool {
 	switch low {
 	case "path", "targetfile", "target_file", "filepath", "file_path",
 		"directorypath", "directory_path", "dir", "directory", "file",
-		"source", "src", "dest", "destination", "target", "paths", "files":
+		"source", "src", "dest", "destination", "paths", "files",
+		"uri", "cwd", "workdir", "root":
 		return true
 	}
 	return strings.Contains(low, "path") || strings.Contains(low, "file") || strings.HasSuffix(low, "dir")
 }
 
-// extractAllToolPaths extracts every path-like value across both Args and RawInput,
-// preventing multi-key bypasses where a benign key shadows a malicious one.
+// extractAllToolPaths extracts every path-like value across both Args and RawInput
+// (including nested objects/arrays), preventing multi-key and nested-key bypasses.
 func extractAllToolPaths(tc acpToolCall) ([]string, bool) {
 	var out []string
 	ok := true
-	collect := func(m map[string]any) {
+	var collect func(m map[string]any)
+	collect = func(m map[string]any) {
 		for k, v := range m {
 			if !isPathLikeKey(k) {
+				switch nested := v.(type) {
+				case map[string]any:
+					collect(nested)
+				case []any:
+					for _, elem := range nested {
+						if sub, isMap := elem.(map[string]any); isMap {
+							collect(sub)
+						}
+					}
+				}
 				continue
 			}
 			switch val := v.(type) {
@@ -792,7 +821,8 @@ func extractAllToolPaths(tc acpToolCall) ([]string, bool) {
 						out = append(out, trimmed)
 					}
 				}
-			case nil:
+			case bool, nil:
+				// Boolean flags like EmptyFile are not filesystem paths.
 			default:
 				ok = false
 			}

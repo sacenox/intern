@@ -518,6 +518,11 @@ func (d *Daemon) checkContent(channelID int64, body string) error {
 	if d.cfg.Token != "" {
 		secrets = append(secrets, d.cfg.Token)
 	}
+	d.tokensMu.RLock()
+	for tok := range d.tokens {
+		secrets = append(secrets, tok)
+	}
+	d.tokensMu.RUnlock()
 	return checkOutboundContent(scope, body, secrets, d.localPaths, d.hostname)
 }
 

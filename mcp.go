@@ -359,9 +359,6 @@ var workerMCPTools = []mcpTool{
 	},
 }
 
-// Keep mcpTools alias referencing coordinator tools for backward compatibility.
-var mcpTools = coordinatorMCPTools
-
 func toolsForRole(role MCPRole) []mcpTool {
 	if role == MCPRoleWorker {
 		return workerMCPTools
