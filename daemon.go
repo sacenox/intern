@@ -54,6 +54,7 @@ type Daemon struct {
 	store      *Store
 	spaces     *SpaceManager
 	habitats   *HabitatManager
+	skills     *SkillManager
 	runtime    *Runtime
 	logger     *log.Logger
 	localPaths []string
@@ -86,14 +87,20 @@ func runDaemon(cfg Config, configPath string) error {
 	habitats := newHabitatManager(cfg.StateDir, cfg.ReposDir, spaces)
 	hostname, _ := os.Hostname()
 	logger := log.New(os.Stderr, "", log.LstdFlags)
+	skills := newSkillManager(cfg.SkillDirs, logger)
+	_ = skills.Discover()
+	privatePaths := make([]string, 0, 3+len(cfg.SkillDirs))
+	privatePaths = append(privatePaths, cfg.ReposDir, cfg.StateDir, cfg.SocketPath)
+	privatePaths = append(privatePaths, cfg.SkillDirs...)
 	d := &Daemon{
 		cfg:        cfg,
 		irvc:       newIrvcClient(cfg.IrvcURL, cfg.Token),
 		store:      store,
 		spaces:     spaces,
 		habitats:   habitats,
+		skills:     skills,
 		logger:     logger,
-		localPaths: localPrivatePaths(cfg.ReposDir, cfg.StateDir, cfg.SocketPath),
+		localPaths: localPrivatePaths(privatePaths...),
 		hostname:   hostname,
 		channels:   map[int64]IrvcChannel{},
 		tokens:     map[string]mcpPrincipal{},
@@ -133,6 +140,10 @@ func runDaemon(cfg Config, configPath string) error {
 	mux.HandleFunc("POST /worker/stop", d.handleWorkerStop)
 	mux.HandleFunc("POST /worker/archive", d.handleWorkerArchive)
 	mux.HandleFunc("POST /worker/ask", d.handleWorkerAsk)
+
+	// Read-only skills endpoints (accessible to both coordinator and worker tokens)
+	mux.HandleFunc("GET /skills", d.handleSkillsList)
+	mux.HandleFunc("GET /skills/load", d.handleSkillsLoad)
 
 	srv := &http.Server{Handler: mux}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -1440,5 +1451,50 @@ func (d *Daemon) handleWorkerAsk(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"question_id": q.ID,
 		"note":        "Question recorded. End your turn immediately now; the Space coordinator will be woken urgently and will reply in your next turn.",
+	})
+}
+
+// --- Read-Only Skills Endpoints ---
+
+func (d *Daemon) handleSkillsList(w http.ResponseWriter, r *http.Request) {
+	if _, err := d.authenticateMCPRequest(r); err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	list := []SkillSummary{}
+	if d.skills != nil {
+		list = d.skills.List()
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (d *Daemon) handleSkillsLoad(w http.ResponseWriter, r *http.Request) {
+	if _, err := d.authenticateMCPRequest(r); err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	name := strings.TrimSpace(r.URL.Query().Get("name"))
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, errors.New("name is required"))
+		return
+	}
+	file := strings.TrimSpace(r.URL.Query().Get("file"))
+	if d.skills == nil {
+		writeErr(w, http.StatusNotFound, fmt.Errorf("skill %q not found", name))
+		return
+	}
+	content, normFile, err := d.skills.Load(name, file)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errSkillNotFound) {
+			status = http.StatusNotFound
+		}
+		writeErr(w, status, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"name":    name,
+		"file":    normFile,
+		"content": content,
 	})
 }

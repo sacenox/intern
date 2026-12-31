@@ -30,7 +30,7 @@ func TestSpaceFolderSetupPermissionsAndAgentsRev(t *testing.T) {
 		IsDM:        false,
 		Scope:       "shared",
 	}
-	changed, h1, err := sm.EnsureSpaceDir(info, repos)
+	changed, h1, err := sm.EnsureSpaceDir(info, repos, nil)
 	if err != nil || !changed || h1 == "" {
 		t.Fatalf("first EnsureSpaceDir: changed=%v hash=%q err=%v", changed, h1, err)
 	}
@@ -53,6 +53,9 @@ func TestSpaceFolderSetupPermissionsAndAgentsRev(t *testing.T) {
 	if !strings.HasPrefix(string(agentsRaw), CoordinatorContractHeader) {
 		t.Fatalf("AGENTS.md does not start with CoordinatorContractHeader")
 	}
+	if strings.Contains(string(agentsRaw), "Available skills") {
+		t.Fatalf("AGENTS.md must omit Available skills when no skills are configured")
+	}
 
 	// MEMORY.md must be 0600 and files/ must be 0700.
 	memSt, err := os.Stat(sm.MemoryPath(info.SpaceID))
@@ -65,22 +68,37 @@ func TestSpaceFolderSetupPermissionsAndAgentsRev(t *testing.T) {
 	}
 
 	// Idempotent second call: changed=false.
-	changed, h2, err := sm.EnsureSpaceDir(info, repos)
+	changed, h2, err := sm.EnsureSpaceDir(info, repos, nil)
 	if err != nil || changed || h2 != h1 {
 		t.Fatalf("second EnsureSpaceDir: changed=%v h1=%s h2=%s err=%v", changed, h1, h2, err)
 	}
 
 	// Adding a repo updates AGENTS.md cleanly even though it was 0444.
-	changed, h3, err := sm.EnsureSpaceDir(info, []string{"intern", "irvc"})
+	changed, h3, err := sm.EnsureSpaceDir(info, []string{"intern", "irvc"}, nil)
 	if err != nil || !changed || h3 == h1 {
 		t.Fatalf("updated EnsureSpaceDir: changed=%v err=%v", changed, err)
+	}
+
+	// Adding skills updates AGENTS.md and changes hash cleanly.
+	changed, h4, err := sm.EnsureSpaceDir(info, []string{"intern", "irvc"}, []SkillSummary{
+		{Name: "design", Description: "Visual design preferences"},
+	})
+	if err != nil || !changed || h4 == h3 {
+		t.Fatalf("skills EnsureSpaceDir: changed=%v h3=%s h4=%s err=%v", changed, h3, h4, err)
+	}
+	agentsWithSkills, err := os.ReadFile(sm.AgentsPath(info.SpaceID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(agentsWithSkills), "## Available skills") || !strings.Contains(string(agentsWithSkills), "- design: Visual design preferences") {
+		t.Fatalf("AGENTS.md missing rendered skills:\n%s", string(agentsWithSkills))
 	}
 }
 
 func TestSpaceMemoryBudgetsAndSymlinkSafety(t *testing.T) {
 	sm := newSpaceManager(t.TempDir(), t.TempDir())
 	info := SpaceInfo{SpaceID: "dm-55", ChannelID: 55, ChannelName: "alice", IsDM: true, Scope: "private"}
-	if _, _, err := sm.EnsureSpaceDir(info, nil); err != nil {
+	if _, _, err := sm.EnsureSpaceDir(info, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -166,7 +184,7 @@ func TestRenderSpaceBriefFixedBudget(t *testing.T) {
 func TestSpaceUTF8SafePaginationAndConcurrentAppend(t *testing.T) {
 	sm := newSpaceManager(t.TempDir(), t.TempDir())
 	info := SpaceInfo{SpaceID: "ch-99", ChannelID: 99, ChannelName: "dev", Scope: "shared"}
-	if _, _, err := sm.EnsureSpaceDir(info, nil); err != nil {
+	if _, _, err := sm.EnsureSpaceDir(info, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	// Multi-byte UTF-8 runes (emoji = 4 bytes each) must never be split mid-rune.

@@ -93,7 +93,7 @@ func (sm *SpaceManager) FilesDir(spaceID string) string {
 
 // EnsureSpaceDir creates the Space directory layout and refreshes read-only AGENTS.md
 // whenever its content changes. Returns (changed, contentHash, err).
-func (sm *SpaceManager) EnsureSpaceDir(info SpaceInfo, repos []string) (bool, string, error) {
+func (sm *SpaceManager) EnsureSpaceDir(info SpaceInfo, repos []string, skills []SkillSummary) (bool, string, error) {
 	dir := sm.SpaceDir(info.SpaceID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, "", fmt.Errorf("create space dir %s: %w", dir, err)
@@ -109,7 +109,7 @@ func (sm *SpaceManager) EnsureSpaceDir(info SpaceInfo, repos []string) (bool, st
 		}
 	}
 
-	rendered := RenderSpaceAgentsMD(info, repos)
+	rendered := RenderSpaceAgentsMD(info, repos, skills)
 	sum := sha256.Sum256([]byte(rendered))
 	hash := hex.EncodeToString(sum[:])
 
@@ -161,7 +161,7 @@ NEVER run shell commands or edit repository files directly—delegate all coding
 Parallel workers batch automatically: spawn them together, stay concise, and wait for the single wake update.
 Reply via intern_reply (or intern_upload/intern_react). Use MEMORY.md for durable notes and files/ for reports. Never edit AGENTS.md (read-only).`
 
-func RenderSpaceAgentsMD(info SpaceInfo, repos []string) string {
+func RenderSpaceAgentsMD(info SpaceInfo, repos []string, skills []SkillSummary) string {
 	var b strings.Builder
 	b.WriteString(CoordinatorContractHeader)
 	b.WriteString("\n\n")
@@ -183,6 +183,10 @@ func RenderSpaceAgentsMD(info SpaceInfo, repos []string) string {
 		for _, r := range repos {
 			fmt.Fprintf(&b, "- `%s`\n", r)
 		}
+	}
+	if skillsBlock := RenderSkillsIndex(skills); skillsBlock != "" {
+		b.WriteByte('\n')
+		b.WriteString(skillsBlock)
 	}
 	b.WriteString(`
 ## Delegation & Space Tools

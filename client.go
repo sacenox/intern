@@ -390,3 +390,30 @@ func (c *DaemonClient) WorkerAsk(question string, choices []string) (map[string]
 	err := c.doJSON(http.MethodPost, "/worker/ask", payload, &out)
 	return out, err
 }
+
+func (c *DaemonClient) SkillList() ([]SkillSummary, error) {
+	var out []SkillSummary
+	err := c.doJSON(http.MethodGet, "/skills", nil, &out)
+	if err != nil {
+		return nil, err
+	}
+	if out == nil {
+		out = []SkillSummary{}
+	}
+	return out, nil
+}
+
+func (c *DaemonClient) SkillLoad(name, file string) (string, error) {
+	q := url.Values{}
+	q.Set("name", name)
+	if file != "" {
+		q.Set("file", file)
+	}
+	var resp struct {
+		Name    string `json:"name"`
+		File    string `json:"file"`
+		Content string `json:"content"`
+	}
+	err := c.doJSON(http.MethodGet, "/skills/load?"+q.Encode(), nil, &resp)
+	return resp.Content, err
+}

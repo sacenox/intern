@@ -64,6 +64,8 @@ func newTestDaemonHTTP(t *testing.T) (*Daemon, *http.ServeMux, string) {
 	mux.HandleFunc("POST /worker/stop", d.handleWorkerStop)
 	mux.HandleFunc("POST /worker/archive", d.handleWorkerArchive)
 	mux.HandleFunc("POST /worker/ask", d.handleWorkerAsk)
+	mux.HandleFunc("GET /skills", d.handleSkillsList)
+	mux.HandleFunc("GET /skills/load", d.handleSkillsLoad)
 	return d, mux, reposDir
 }
 

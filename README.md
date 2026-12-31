@@ -22,7 +22,7 @@
   - **Delegated Workers:**
     - **Repo worker (`project` specified):** Runs in an isolated git worktree under `<state_dir>/worktrees/<worker_id>` on branch `intern/<worker_id>-<slug>` without touching primary checkouts in `repos_dir`.
     - **Scratch worker (`project` omitted):** Runs in an isolated empty directory under `<state_dir>/scratch/<worker_id>`.
-    - Runs with role-scoped `intern mcp --role=worker --space=<id> --worker=<id>` exposing **only** read-only `space_context`, `space_file_read`, and `worker_ask` (no `intern_*` write tools, no nested `worker_start`).
+    - Runs with role-scoped `intern mcp --role=worker --space=<id> --worker=<id>` exposing **only** read-only `space_context`, `space_file_read`, `skill_list`, `skill_load`, and `worker_ask` (no `intern_*` write tools, no nested `worker_start`).
     - Enforces `max_concurrent_workers` per Space (default `6`).
 
 ## MCP tools
@@ -51,6 +51,8 @@
 | `worker_answer` | `worker`, `question_id`, `answer`, `turn?` | Answer a worker's `worker_ask` question and re-enroll it |
 | `worker_stop` | `worker`, `turn?` | Cancel an active worker's current turn |
 | `worker_archive` | `worker` | Archive an idle/stopped/failed worker and safely clean up its worktree/scratch dir |
+| `skill_list` | none | List configured skills (`name`, `description`, relative helper `files`; no host paths) |
+| `skill_load` | `name`, `file?` | Read a skill's `SKILL.md` or a symlink-safe relative UTF-8 helper file (<= 256 KB) |
 
 ### Worker (`intern mcp --role=worker`)
 
@@ -59,11 +61,14 @@
 | `space_context` | `memory_offset?`, `memory_limit?` | Read-only Space brief, paginated `MEMORY.md`, and `files/` listing |
 | `space_file_read` | `path`, `offset?`, `limit?` | Read-only UTF-8 files inside `<space_dir>/files/` |
 | `worker_ask` | `question`, `choices?` | Record a question and wake the Space Coordinator urgently |
+| `skill_list` | none | List configured skills (`name`, `description`, relative helper `files`; no host paths) |
+| `skill_load` | `name`, `file?` | Read a skill's `SKILL.md` or a symlink-safe relative UTF-8 helper file (<= 256 KB) |
 
 ## Deterministic behavior
 
 - **Pickup and typing:** `intern daemon` immediately toggles `👍` on each triggering IRVC message and sends typing indicators every 4 seconds during user-triggered turns.
-- **AGY-first wiring:** When driving `agy acp`, `intern` attaches `_meta.antigravity` (`eagerMcpServers: ["intern"]` and `systemPrompt.append`) on `session/new` and `session/resume`; for non-AGY ACP agents, fresh sessions receive an `INSTRUCTIONS` block.
+- **AGY-first wiring:** When driving `agy acp`, `intern` automatically passes `--include-default-customizations=false` (unless explicitly overridden in `acp_command`) and attaches `_meta.antigravity` (`eagerMcpServers: ["intern"]` and `systemPrompt.append`) on `session/new` and `session/resume`; for non-AGY ACP agents, fresh sessions receive an `INSTRUCTIONS` block.
+- **Zero-symlink Skills Manager:** Configure `skill_dirs` (or `INTERN_SKILL_DIRS`) to point at skill directories (`<dir>/SKILL.md` or `<dir>/<name>/SKILL.md`). Skills are re-scanned fresh on demand without symlinks or restarts, deduplicated by `name` (first directory wins), exposed progressively via compact `Available skills` blocks in coordinator `AGENTS.md` and fresh worker prompts, and loaded on demand via read-only `skill_list` / `skill_load` MCP tools without ever exposing host filesystem paths.
 - **Threading and quoting:** Channel replies always thread under the requesting message (or stay inside an existing thread). Top-level DMs reply inline by default (`mode: "thread"` opens a work thread). Autonomous worker wakeups inherit the originating worker's IRVC thread automatically and also accept explicit `thread_root_id` / `reply_to`.
 - **Privacy and secret guardrails:** Outbound replies and upload captions block `INTERN_IRVC_TOKEN`, active per-agent MCP tokens, and common secret token patterns everywhere. In `scope=shared` channels, local machine paths (`repos_dir`, `state_dir`, `socket_path`, home directories, `/home/<user>`, `/users/<user>`) and local hostnames are rejected so the coordinator rewrites cleanly.
 - **Allowlists:** Both `allowed_channels` and `allowed_dm_users` are fail-closed (empty by default).
@@ -96,6 +101,7 @@ export INTERN_IRVC_TOKEN="irvc_..."
 | `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | Fail-closed allowlist of channel names, IDs, or `*` globs |
 | `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | Fail-closed allowlist of DM usernames or `*` globs |
 | `channel_scopes` | none | Map of channel ID/name to `private` or `shared` |
+| `skill_dirs` | `INTERN_SKILL_DIRS` | Optional list (comma-separated in env, supports `~/`) of skill directories (`<dir>/SKILL.md` or `<dir>/<name>/SKILL.md`) |
 | `acp_command` | `INTERN_ACP_COMMAND` | Default `["agy", "acp"]` |
 | `acp_model` | `INTERN_ACP_MODEL` | Optional model ID |
 | `acp_thought_level` | `INTERN_ACP_THOUGHT_LEVEL` | Optional reasoning effort (`low`, `medium`, `high`, `xhigh`) |

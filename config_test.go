@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -70,5 +72,46 @@ func TestConfigAllowsEventAndGlobs(t *testing.T) {
 	}
 	if got := scoped.channelScope(dmCh); got != "private" {
 		t.Fatalf("expected default dm scope private, got %q", got)
+	}
+}
+
+func TestConfigSkillDirsAndTildeExpansion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("INTERN_SKILL_DIRS", "")
+
+	// Default config has no skill_dirs.
+	defCfg, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(defCfg.SkillDirs) != 0 {
+		t.Fatalf("default SkillDirs = %v, want empty", defCfg.SkillDirs)
+	}
+
+	// Unset env var so config.json takes effect.
+	_ = os.Unsetenv("INTERN_SKILL_DIRS")
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"skill_dirs":["~/my-skills", " /opt/shared-skills ", ""]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFromFile := []string{filepath.Join(home, "my-skills"), "/opt/shared-skills"}
+	if len(cfg.SkillDirs) != len(wantFromFile) || cfg.SkillDirs[0] != wantFromFile[0] || cfg.SkillDirs[1] != wantFromFile[1] {
+		t.Fatalf("config.json SkillDirs = %v, want %v", cfg.SkillDirs, wantFromFile)
+	}
+
+	// INTERN_SKILL_DIRS overrides config.json with trimmed comma-separated entries and ~/ expansion.
+	t.Setenv("INTERN_SKILL_DIRS", " ~/env-skills , /srv/skills , ")
+	envCfg, err := loadConfig(cfgPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFromEnv := []string{filepath.Join(home, "env-skills"), "/srv/skills"}
+	if len(envCfg.SkillDirs) != len(wantFromEnv) || envCfg.SkillDirs[0] != wantFromEnv[0] || envCfg.SkillDirs[1] != wantFromEnv[1] {
+		t.Fatalf("env SkillDirs = %v, want %v", envCfg.SkillDirs, wantFromEnv)
 	}
 }

@@ -37,7 +37,7 @@ Turn routing & IRVC tools:
 const workerInstructions = `You are a delegated intern worker running in an isolated workspace.
 Prompts arrive from the Space coordinator, NOT directly from the human user.
 Execute the requested coding, analysis, or shell work thoroughly inside your workspace, then end your turn with a concise summary of findings, changes, and verification results.
-You have read-only Space tools: space_context(memory_offset?, memory_limit?) and space_file_read(path, offset?, limit?).
+You have read-only Space and skill tools: space_context(memory_offset?, memory_limit?), space_file_read(path, offset?, limit?), skill_list(), and skill_load(name, file?).
 If you are genuinely blocked on a requirement or decision, call worker_ask(question, choices?) and end your turn immediately—the Space coordinator will answer in your next turn.
 You do not post directly to irvc chat and cannot spawn sub-workers.`
 
@@ -166,18 +166,28 @@ func (p *acpAgentProc) mcpServersParam() []map[string]any {
 
 func acpCommandForRole(role MCPRole, baseCmd []string) []string {
 	cmd := slices.Clone(baseCmd)
-	if role != MCPRoleCoordinator || len(cmd) < 2 {
+	if len(cmd) < 2 {
 		return cmd
 	}
 	if !strings.EqualFold(filepath.Base(cmd[0]), "agy") || cmd[1] != "acp" {
 		return cmd
 	}
-	for _, arg := range cmd[2:] {
-		if arg == "--cli_dir_name" || strings.HasPrefix(arg, "--cli_dir_name=") {
-			return cmd
+	hasFlag := func(flagName string) bool {
+		prefix := flagName + "="
+		for _, arg := range cmd[2:] {
+			if arg == flagName || strings.HasPrefix(arg, prefix) {
+				return true
+			}
 		}
+		return false
 	}
-	return append(cmd, "--cli_dir_name", "intern-coordinator")
+	if !hasFlag("--include-default-customizations") {
+		cmd = append(cmd, "--include-default-customizations=false")
+	}
+	if role == MCPRoleCoordinator && !hasFlag("--cli_dir_name") {
+		cmd = append(cmd, "--cli_dir_name", "intern-coordinator")
+	}
+	return cmd
 }
 
 func (p *acpAgentProc) ensureConnLocked(ctx context.Context) (*acpConn, error) {
@@ -622,6 +632,10 @@ func isToolInRole(name string, role MCPRole) bool {
 	return slices.ContainsFunc(tools, func(t mcpTool) bool { return t.Name == name })
 }
 
+func isSkillMCPToolName(name string) bool {
+	return name == "skill_list" || name == "skill_load"
+}
+
 func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
 	if strings.EqualFold(strings.TrimSpace(tc.Kind), "execute") {
 		return false
@@ -647,19 +661,27 @@ func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
 		return false
 	}
 
+	fromTitle := false
 	name := tc.Name
 	if name == "" {
 		name = tc.Title
+		fromTitle = true
 	}
 	if name == "" {
 		return false
 	}
 	if isToolInRole(name, role) {
+		if fromTitle && isSkillMCPToolName(name) {
+			return false
+		}
 		return true
 	}
 	for _, prefix := range []string{"mcp__intern__", "mcp_intern_", "intern/", "intern_"} {
 		if rest, ok := strings.CutPrefix(name, prefix); ok {
 			if isToolInRole(rest, role) {
+				if fromTitle && isSkillMCPToolName(rest) {
+					return false
+				}
 				return true
 			}
 			// Handle older mcp_intern_reply -> intern_reply form for intern_* tools.
