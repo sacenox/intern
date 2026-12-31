@@ -301,7 +301,7 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 		}
 	}
 
-	// Worker allowed MCP tools: ONLY space_context, space_file_read, worker_ask.
+	// Worker allowed MCP tools: space_context, space_file_read, worker_ask, skill_list, skill_load.
 	workerCases := []struct {
 		call acpToolCall
 		want bool
@@ -309,7 +309,20 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 		{acpToolCall{Name: "space_context"}, true},
 		{acpToolCall{Name: "space_file_read"}, true},
 		{acpToolCall{Name: "worker_ask"}, true},
+		{acpToolCall{Name: "skill_list"}, true},
+		{acpToolCall{Name: "skill_load"}, true},
+		{acpToolCall{Name: "mcp_intern_skill_list"}, true},
+		{acpToolCall{Name: "mcp__intern__skill_load"}, true},
 		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_ask"}}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "skill_list"}}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "skill_load"}}, true},
+		// Title-only and Kind=execute must NEVER match skill_list / skill_load.
+		{acpToolCall{Title: "skill_list"}, false},
+		{acpToolCall{Title: "skill_load"}, false},
+		{acpToolCall{Title: "intern/skill_load"}, false},
+		{acpToolCall{Name: "shell", Title: "skill_list"}, false},
+		{acpToolCall{Name: "skill_list", Kind: "execute"}, false},
+		{acpToolCall{Name: "skill_load", Kind: "execute"}, false},
 		{acpToolCall{Name: "intern_reply"}, false},
 		{acpToolCall{Name: "worker_start"}, false},
 		{acpToolCall{Name: "space_memory_write"}, false},
@@ -319,6 +332,28 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 	for _, tc := range workerCases {
 		if got, _ := isAllowedPermissionForRole(MCPRoleWorker, tc.call, spaceDir); got != tc.want {
 			t.Errorf("worker permission(%+v) = %v, want %v", tc.call, got, tc.want)
+		}
+	}
+
+	// Coordinator skill_list / skill_load checks (exact allowed, never Title-only or Kind=execute).
+	coordSkillCases := []struct {
+		call acpToolCall
+		want bool
+	}{
+		{acpToolCall{Name: "skill_list"}, true},
+		{acpToolCall{Name: "skill_load"}, true},
+		{acpToolCall{Name: "mcp_intern_skill_load"}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "skill_list"}}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "skill_load"}}, true},
+		{acpToolCall{Title: "skill_list"}, false},
+		{acpToolCall{Title: "skill_load"}, false},
+		{acpToolCall{Title: "intern/skill_list"}, false},
+		{acpToolCall{Name: "skill_list", Kind: "execute"}, false},
+		{acpToolCall{Name: "skill_load", Kind: "execute"}, false},
+	}
+	for _, tc := range coordSkillCases {
+		if got := isRoleMCPTool(tc.call, MCPRoleCoordinator); got != tc.want {
+			t.Errorf("coordinator isRoleMCPTool(%+v) = %v, want %v", tc.call, got, tc.want)
 		}
 	}
 
@@ -335,18 +370,40 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 		t.Fatalf("coordinator explicit plan mode = %q, want plan", got)
 	}
 
-	// Coordinator AGY command gets isolated --cli_dir_name; workers and non-AGY commands stay unchanged.
+	// AGY commands get --include-default-customizations=false for BOTH coordinator and worker,
+	// plus --cli_dir_name intern-coordinator for coordinator; explicit flags are respected and
+	// non-AGY ACP harnesses stay unchanged.
 	gotCoord := acpCommandForRole(MCPRoleCoordinator, []string{"agy", "acp"})
-	if len(gotCoord) != 4 || gotCoord[2] != "--cli_dir_name" || gotCoord[3] != "intern-coordinator" {
-		t.Fatalf("acpCommandForRole coordinator = %v", gotCoord)
+	wantCoord := []string{"agy", "acp", "--include-default-customizations=false", "--cli_dir_name", "intern-coordinator"}
+	if len(gotCoord) != len(wantCoord) {
+		t.Fatalf("acpCommandForRole coordinator = %v, want %v", gotCoord, wantCoord)
+	}
+	for i := range wantCoord {
+		if gotCoord[i] != wantCoord[i] {
+			t.Fatalf("acpCommandForRole coordinator = %v, want %v", gotCoord, wantCoord)
+		}
 	}
 	gotWorker := acpCommandForRole(MCPRoleWorker, []string{"agy", "acp"})
-	if len(gotWorker) != 2 {
-		t.Fatalf("acpCommandForRole worker = %v, want unchanged", gotWorker)
+	wantWorker := []string{"agy", "acp", "--include-default-customizations=false"}
+	if len(gotWorker) != len(wantWorker) || gotWorker[2] != wantWorker[2] {
+		t.Fatalf("acpCommandForRole worker = %v, want %v", gotWorker, wantWorker)
+	}
+	// Explicit override via --include-default-customizations=true or bare flag is preserved.
+	gotOverrideEq := acpCommandForRole(MCPRoleWorker, []string{"agy", "acp", "--include-default-customizations=true"})
+	if len(gotOverrideEq) != 3 || gotOverrideEq[2] != "--include-default-customizations=true" {
+		t.Fatalf("acpCommandForRole explicit =true override = %v", gotOverrideEq)
+	}
+	gotOverrideBare := acpCommandForRole(MCPRoleCoordinator, []string{"agy", "acp", "--include-default-customizations", "--cli_dir_name=custom"})
+	if len(gotOverrideBare) != 4 || gotOverrideBare[2] != "--include-default-customizations" || gotOverrideBare[3] != "--cli_dir_name=custom" {
+		t.Fatalf("acpCommandForRole explicit bare override = %v", gotOverrideBare)
 	}
 	gotOther := acpCommandForRole(MCPRoleCoordinator, []string{"opencode", "acp"})
 	if len(gotOther) != 2 {
 		t.Fatalf("acpCommandForRole opencode = %v, want unchanged", gotOther)
+	}
+	gotOtherWorker := acpCommandForRole(MCPRoleWorker, []string{"opencode", "acp"})
+	if len(gotOtherWorker) != 2 {
+		t.Fatalf("acpCommandForRole opencode worker = %v, want unchanged", gotOtherWorker)
 	}
 
 	// mcpServersParam passes INTERN_MCP_TOKEN via MCP server env only.

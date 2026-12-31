@@ -314,6 +314,26 @@ var coordinatorMCPTools = []mcpTool{
 			"required": []string{"worker"},
 		},
 	},
+	{
+		Name:        "skill_list",
+		Description: "List configured skills with their names, descriptions, and optional helper files.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
+		Name:        "skill_load",
+		Description: "Read a skill's SKILL.md instructions (or an optional relative helper file inside that skill).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string", "description": "Skill name from skill_list or the Available skills index"},
+				"file": map[string]any{"type": "string", "description": "Optional relative helper file path within the skill (omit to read SKILL.md)"},
+			},
+			"required": []string{"name"},
+		},
+	},
 }
 
 var workerMCPTools = []mcpTool{
@@ -355,6 +375,26 @@ var workerMCPTools = []mcpTool{
 				},
 			},
 			"required": []string{"question"},
+		},
+	},
+	{
+		Name:        "skill_list",
+		Description: "List configured skills with their names, descriptions, and optional helper files.",
+		InputSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+	},
+	{
+		Name:        "skill_load",
+		Description: "Read a skill's SKILL.md instructions (or an optional relative helper file inside that skill).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"name": map[string]any{"type": "string", "description": "Skill name from skill_list or the Available skills index"},
+				"file": map[string]any{"type": "string", "description": "Optional relative helper file path within the skill (omit to read SKILL.md)"},
+			},
+			"required": []string{"name"},
 		},
 	},
 }
@@ -681,6 +721,20 @@ func callMCPTool(client *DaemonClient, role MCPRole, name string, rawArgs json.R
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
 			out, err = client.WorkerAsk(args.Question, args.Choices)
+		}
+	case "skill_list":
+		out, err = client.SkillList()
+	case "skill_load":
+		var args struct {
+			Name string `json:"name"`
+			File string `json:"file"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			var content string
+			content, err = client.SkillLoad(args.Name, args.File)
+			if err == nil {
+				return content, false
+			}
 		}
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true

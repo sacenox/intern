@@ -303,6 +303,10 @@ func (rt *Runtime) EnsureSpace(ch IrvcChannel) (SpaceRecord, error) {
 
 func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
 	repos := DiscoverRepos(rt.daemon.cfg.ReposDir)
+	var skills []SkillSummary
+	if rt.daemon.skills != nil {
+		skills = rt.daemon.skills.List()
+	}
 	info := SpaceInfo{
 		SpaceID:     sp.SpaceID,
 		ChannelID:   sp.ChannelID,
@@ -311,7 +315,7 @@ func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
 		Scope:       sp.Scope,
 		InputsRev:   sp.InputsRev,
 	}
-	changed, _, err := rt.spaces.EnsureSpaceDir(info, repos)
+	changed, _, err := rt.spaces.EnsureSpaceDir(info, repos, skills)
 	if err != nil {
 		return err
 	}
@@ -321,7 +325,7 @@ func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
 			sp.InputsRev = rev
 			if sp.SessionID != "" {
 				_, _ = rt.store.EnqueueInbox(TargetSpace, sp.SpaceID, InboxKindSystemNote, SystemNotePayload{
-					Note:      fmt.Sprintf("AGENTS.md updated to revision %d (config or repositories changed). Re-read AGENTS.md if needed.", rev),
+					Note:      fmt.Sprintf("AGENTS.md updated to revision %d (config, repositories, or skills changed). Re-read AGENTS.md if needed.", rev),
 					InputsRev: rev,
 				}, false)
 			}
@@ -1106,6 +1110,12 @@ func (rt *Runtime) buildWorkerPrompt(sp SpaceRecord, w WorkerRecord, batch []Inb
 		}, files)
 		b.WriteString(brief)
 		b.WriteByte('\n')
+		if rt.daemon.skills != nil {
+			if skillsBlock := RenderSkillsIndex(rt.daemon.skills.List()); skillsBlock != "" {
+				b.WriteString(skillsBlock)
+				b.WriteByte('\n')
+			}
+		}
 		if w.Project != "" {
 			fmt.Fprintf(&b, "Workspace: isolated git worktree for project %q on branch %q.\n\n", w.Project, w.Branch)
 		} else {

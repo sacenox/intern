@@ -19,6 +19,7 @@ type Config struct {
 	AllowedChannels      []string          `json:"allowed_channels,omitempty"`
 	AllowedDMUsers       []string          `json:"allowed_dm_users,omitempty"`
 	ChannelScopes        map[string]string `json:"channel_scopes,omitempty"`
+	SkillDirs            []string          `json:"skill_dirs,omitempty"`
 	ContextInitialLimit  int               `json:"context_initial_limit,omitempty"`
 	ContextMaxMessages   int               `json:"context_max_messages,omitempty"`
 	ACPCommand           []string          `json:"acp_command,omitempty"`
@@ -95,6 +96,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v, ok := os.LookupEnv("INTERN_ALLOWED_DM_USERS"); ok {
 		cfg.AllowedDMUsers = splitCSV(v)
 	}
+	if v, ok := os.LookupEnv("INTERN_SKILL_DIRS"); ok {
+		cfg.SkillDirs = splitCSV(v)
+	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_INITIAL_LIMIT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ContextInitialLimit = n
@@ -144,6 +148,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if overrides.StateDir != "" {
 		cfg.StateDir = overrides.StateDir
 	}
+	if len(overrides.SkillDirs) > 0 {
+		cfg.SkillDirs = overrides.SkillDirs
+	}
 	if len(overrides.ACPCommand) > 0 {
 		cfg.ACPCommand = overrides.ACPCommand
 	}
@@ -182,6 +189,7 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if cfg.MaxConcurrentWorkers <= 0 {
 		cfg.MaxConcurrentWorkers = 6
 	}
+	cfg.SkillDirs = normalizeSkillDirs(cfg.SkillDirs)
 	cfg.UIAddr = strings.TrimSpace(cfg.UIAddr)
 	if cfg.UIAddr != "" {
 		if err := validateLoopbackAddr(cfg.UIAddr); err != nil {

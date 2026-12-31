@@ -40,7 +40,7 @@ func TestHabitatManagerWorktreeScratchFilesAndCleanup(t *testing.T) {
 
 	sm := newSpaceManager(stateDir, reposDir)
 	spaceInfo := SpaceInfo{SpaceID: "ch-54", ChannelID: 54, ChannelName: "dev", Scope: "shared"}
-	if _, _, err := sm.EnsureSpaceDir(spaceInfo, []string{"demo"}); err != nil {
+	if _, _, err := sm.EnsureSpaceDir(spaceInfo, []string{"demo"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := sm.WriteSpaceFile("ch-54", "specs/plan.md", "# Plan\n"); err != nil {

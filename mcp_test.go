@@ -34,6 +34,7 @@ func TestMCPRoleIsolationAndFrontLoadedContract(t *testing.T) {
 		"space_context", "space_memory_write", "space_file_read", "space_file_write",
 		"worker_start", "worker_send", "worker_read", "worker_list", "worker_search",
 		"worker_answer", "worker_stop", "worker_archive",
+		"skill_list", "skill_load",
 	} {
 		if !coordNames[mustHave] {
 			t.Errorf("coordinator missing tool %q", mustHave)
@@ -43,7 +44,7 @@ func TestMCPRoleIsolationAndFrontLoadedContract(t *testing.T) {
 		t.Error("coordinator must not expose worker_ask")
 	}
 
-	// Worker tools/list includes ONLY read-only Space tools + worker_ask.
+	// Worker tools/list includes ONLY read-only Space/skill tools + worker_ask.
 	workerListResp := handleMCPRequest(client, MCPConfig{Role: MCPRoleWorker, SpaceID: "ch-54", WorkerID: "w-1"}, rpcRequest{
 		JSONRPC: "2.0",
 		ID:      json.RawMessage("2"),
@@ -51,14 +52,14 @@ func TestMCPRoleIsolationAndFrontLoadedContract(t *testing.T) {
 	})
 	workerMap := workerListResp.Result.(map[string]any)
 	workerTools := workerMap["tools"].([]mcpTool)
-	if len(workerTools) != 3 {
-		t.Fatalf("worker must have exactly 3 tools, got %d: %+v", len(workerTools), workerTools)
+	if len(workerTools) != 5 {
+		t.Fatalf("worker must have exactly 5 tools, got %d: %+v", len(workerTools), workerTools)
 	}
 	workerNames := map[string]bool{}
 	for _, tool := range workerTools {
 		workerNames[tool.Name] = true
 	}
-	for _, mustHave := range []string{"space_context", "space_file_read", "worker_ask"} {
+	for _, mustHave := range []string{"space_context", "space_file_read", "worker_ask", "skill_list", "skill_load"} {
 		if !workerNames[mustHave] {
 			t.Errorf("worker missing tool %q", mustHave)
 		}
