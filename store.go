@@ -190,6 +190,15 @@ CREATE TABLE IF NOT EXISTS irvc_seen (
 	inbox_id INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS guardrail_blocks (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	space_id TEXT NOT NULL,
+	thread_root_id INTEGER NOT NULL DEFAULT 0,
+	reason TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_guardrail_blocks_space ON guardrail_blocks(space_id, id);
 `
 
 func openStore(stateDir string) (*Store, error) {
@@ -1637,4 +1646,202 @@ func nonNilInt64Map(m map[string]int64) map[string]int64 {
 		return map[string]int64{}
 	}
 	return m
+}
+
+type GuardrailBlockRecord struct {
+	ID           int64  `json:"id"`
+	SpaceID      string `json:"spaceId"`
+	ThreadRootID int64  `json:"threadRootId,omitempty"`
+	Reason       string `json:"reason"`
+	CreatedAt    int64  `json:"createdAt"`
+}
+
+func (s *Store) DBSizeBytes() int64 {
+	if s == nil || s.path == "" {
+		return 0
+	}
+	var total int64
+	for _, p := range []string{s.path, s.path + "-wal", s.path + "-shm"} {
+		if st, err := os.Stat(p); err == nil {
+			total += st.Size()
+		}
+	}
+	return total
+}
+
+func (s *Store) ListSpaces() ([]SpaceRecord, error) {
+	rows, err := s.db.Query(`
+		SELECT space_id, channel_id, channel_name, is_dm, scope, session_id, inputs_rev,
+		       last_seen_id, last_seen_at, active_threads_json, last_used_at, created_at, updated_at
+		FROM spaces
+		ORDER BY updated_at DESC, space_id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SpaceRecord
+	for rows.Next() {
+		rec, err := scanSpaceRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllWorkers(includeArchived bool) ([]WorkerRecord, error) {
+	q := workerSelectSQL
+	if !includeArchived {
+		q += ` WHERE state != 'archived'`
+	}
+	q += ` ORDER BY updated_at DESC, id ASC`
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkerRecord
+	for rows.Next() {
+		w, err := scanWorkerRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListAllWaits() (map[string]WaitState, error) {
+	rows, err := s.db.Query(`
+		SELECT space_id, waiting_workers_json, reported_questions_json, after_seqs_json, completed_workers_json
+		FROM waits
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]WaitState{}
+	for rows.Next() {
+		var spaceID, waitingJSON, reportedJSON, afterJSON, completedJSON string
+		if err := rows.Scan(&spaceID, &waitingJSON, &reportedJSON, &afterJSON, &completedJSON); err != nil {
+			return nil, err
+		}
+		out[spaceID] = parseWaitState(waitingJSON, reportedJSON, afterJSON, completedJSON)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListSpaceInbox(spaceID string, limit int) ([]InboxItem, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`
+		SELECT id, target_kind, target_id, kind, status, payload_json, starts_turn, created_at
+		FROM inbox
+		WHERE target_kind = ? AND target_id = ?
+		ORDER BY id DESC
+		LIMIT ?
+	`, string(TargetSpace), spaceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanInboxRows(rows)
+}
+
+func (s *Store) RecordGuardrailBlock(spaceID string, threadRootID int64, reason string) error {
+	if s == nil || s.db == nil || strings.TrimSpace(spaceID) == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		INSERT INTO guardrail_blocks (space_id, thread_root_id, reason, created_at)
+		VALUES (?, ?, ?, ?)
+	`, spaceID, threadRootID, strings.TrimSpace(reason), time.Now().Unix())
+	return err
+}
+
+func (s *Store) ListGuardrailBlocks(spaceID string, limit int) ([]GuardrailBlockRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`
+		SELECT id, space_id, thread_root_id, reason, created_at
+		FROM guardrail_blocks
+		WHERE space_id = ?
+		ORDER BY id DESC
+		LIMIT ?
+	`, spaceID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []GuardrailBlockRecord
+	for rows.Next() {
+		var r GuardrailBlockRecord
+		if err := rows.Scan(&r.ID, &r.SpaceID, &r.ThreadRootID, &r.Reason, &r.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ReadWorkerTranscript returns up to limit recent messages in chronological order for the web UI,
+// bounded by maxTotalBytes so very large worker histories remain fast to inspect.
+func (s *Store) ReadWorkerTranscript(workerID string, limit int, maxTotalBytes int) (msgs []WorkerMessage, total int, truncated bool, err error) {
+	if limit <= 0 || limit > 500 {
+		limit = 200
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = 256 * 1024
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM worker_messages WHERE worker_id = ?`, workerID).Scan(&total); err != nil {
+		return nil, 0, false, err
+	}
+	rows, err := s.db.Query(`
+		SELECT id, worker_id, seq, role, sender, body, created_at
+		FROM worker_messages
+		WHERE worker_id = ?
+		ORDER BY id DESC
+		LIMIT ?
+	`, workerID, limit)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer rows.Close()
+	var rev []WorkerMessage
+	for rows.Next() {
+		var m WorkerMessage
+		if err := rows.Scan(&m.ID, &m.WorkerID, &m.Seq, &m.Role, &m.Sender, &m.Body, &m.CreatedAt); err != nil {
+			return nil, 0, false, err
+		}
+		rev = append(rev, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, false, err
+	}
+	if len(rev) < total {
+		truncated = true
+	}
+	// Keep the most recent messages within maxTotalBytes, then return chronologically.
+	used := 0
+	var kept []WorkerMessage
+	for _, m := range rev {
+		if len(m.Body) > 64*1024 {
+			m.Body = truncateUTF8Bytes(m.Body, 64*1024-16) + "\n...[truncated]"
+			truncated = true
+		}
+		if used+len(m.Body) > maxTotalBytes && len(kept) > 0 {
+			truncated = true
+			break
+		}
+		used += len(m.Body)
+		kept = append(kept, m)
+	}
+	for i := len(kept) - 1; i >= 0; i-- {
+		msgs = append(msgs, kept[i])
+	}
+	return msgs, total, truncated, nil
 }

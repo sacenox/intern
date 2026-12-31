@@ -86,9 +86,15 @@ export INTERN_IRVC_TOKEN="irvc_..."
 ### CLI
 
 - Global flags (before `<command>`): `--config`, `--irvc-url`, `--repos-dir`, `--socket`, `--state-dir`
-- `intern daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]`
+- `intern daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE] [--ui-addr ADDR]`
 - `intern mcp [--role coordinator|worker] [--space ID] [--worker ID]`
 - `intern status`
+
+### Local Web UI
+
+`intern daemon` includes an optional single-binary local web UI (embedded via `//go:embed`, zero external network requests) for inspecting Spaces, live workers, diffs, `MEMORY.md`, `files/`, activity/guardrail blocks, and active ACP subprocesses, as well as stopping, archiving, answering, or following up with workers.
+
+Enable it by setting `ui_addr` in `config.json`, `INTERN_UI_ADDR` in the environment, or `--ui-addr` on `intern daemon` (for example `127.0.0.1:7842`). It is opt-in (disabled by default) and strictly restricted to loopback bind addresses (`127.0.0.1`, `::1`, or `localhost`), with loopback `Host` header validation (DNS-rebinding protection) and same-origin CSRF checks on all mutations. When enabled, `intern status` includes `uiUrl`.
 
 ## Configuration
 
@@ -110,6 +116,7 @@ export INTERN_IRVC_TOKEN="irvc_..."
 | `max_concurrent_workers` | `INTERN_MAX_CONCURRENT_WORKERS` | Max active workers per Space (default `6`) |
 | `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | Initial catch-up message limit (default `50`) |
 | `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | Max unread messages paginated per catch-up (default `200`) |
+| `ui_addr` | `INTERN_UI_ADDR` | Optional loopback bind address for the local web UI (e.g. `127.0.0.1:7842`; default `""` / disabled; rejects non-loopback addresses) |
 
 ## Development
 

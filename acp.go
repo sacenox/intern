@@ -124,6 +124,7 @@ func (e agentError) Error() string {
 type acpConn struct {
 	cmd       *exec.Cmd
 	command   []string
+	startedAt time.Time
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
 	writeMu   sync.Mutex
@@ -172,6 +173,7 @@ func startACPConn(
 	c := &acpConn{
 		cmd:       cmd,
 		command:   slices.Clone(command),
+		startedAt: time.Now(),
 		stdin:     stdin,
 		stdout:    stdout,
 		pending:   map[string]chan acpMessage{},
@@ -405,6 +407,13 @@ func (c *acpConn) alive() bool {
 	default:
 		return true
 	}
+}
+
+func (c *acpConn) pid() int {
+	if c == nil || c.cmd == nil || c.cmd.Process == nil {
+		return 0
+	}
+	return c.cmd.Process.Pid
 }
 
 func (c *acpConn) restoreMethod() string {

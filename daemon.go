@@ -30,6 +30,7 @@ type DaemonStatus struct {
 	BotUser         string   `json:"botUser"`
 	BotID           int64    `json:"botId"`
 	ReposDir        string   `json:"reposDir"`
+	UIURL           string   `json:"uiUrl,omitempty"`
 	AllowedChannels []string `json:"allowedChannels,omitempty"`
 	AllowedDMUsers  []string `json:"allowedDmUsers,omitempty"`
 	Spaces          int      `json:"spaces"`
@@ -68,6 +69,9 @@ type Daemon struct {
 
 	tokensMu sync.RWMutex
 	tokens   map[string]mcpPrincipal
+
+	uiHub *uiEventHub
+	uiSrv *uiServer
 }
 
 func runDaemon(cfg Config, configPath string) error {
@@ -104,11 +108,25 @@ func runDaemon(cfg Config, configPath string) error {
 		hostname:   hostname,
 		channels:   map[int64]IrvcChannel{},
 		tokens:     map[string]mcpPrincipal{},
+		uiHub:      newUIEventHub(250 * time.Millisecond),
 	}
 	d.runtime = newRuntime(d, store, spaces, habitats, configPath)
 
+	var uiLn net.Listener
+	if cfg.UIAddr != "" {
+		uiSrv, lnUI, err := startUIServer(d, cfg.UIAddr)
+		if err != nil {
+			return err
+		}
+		d.uiSrv = uiSrv
+		uiLn = lnUI
+	}
+
 	ln, err := listenUnix(cfg.SocketPath)
 	if err != nil {
+		if uiLn != nil {
+			_ = uiLn.Close()
+		}
 		return err
 	}
 	defer func() {
@@ -158,13 +176,24 @@ func runDaemon(cfg Config, configPath string) error {
 	}
 
 	if err := d.runtime.Start(ctx); err != nil {
+		if uiLn != nil {
+			_ = uiLn.Close()
+		}
+		d.Close()
 		return err
+	}
+	if d.uiSrv != nil && uiLn != nil {
+		logger.Printf("intern web UI listening on %s", d.uiSrv.URL())
+		go func() {
+			if err := d.uiSrv.Serve(uiLn); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Printf("intern web UI server error: %v", err)
+			}
+		}()
 	}
 	go d.connectLoop(ctx)
 	go func() {
 		<-ctx.Done()
-		d.closeWS()
-		d.runtime.Close()
+		d.Close()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
@@ -175,6 +204,57 @@ func runDaemon(cfg Config, configPath string) error {
 		return err
 	}
 	return nil
+}
+
+// Close gracefully stops the WebSocket loop, runtime actors, SSE streams, and local UI HTTP server.
+func (d *Daemon) Close() {
+	if d == nil {
+		return
+	}
+	d.closeWS()
+	if d.runtime != nil {
+		d.runtime.Close()
+	}
+	if d.uiHub != nil {
+		d.uiHub.Close()
+	}
+	if d.uiSrv != nil {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = d.uiSrv.Shutdown(shutCtx)
+	}
+}
+
+func (d *Daemon) notifyUI(reason string) {
+	if d == nil || d.uiHub == nil {
+		return
+	}
+	d.uiHub.Notify(reason)
+}
+
+func (d *Daemon) recordGuardrailBlock(spaceID string, threadRootID int64, reason string) {
+	if d == nil || d.store == nil || spaceID == "" {
+		return
+	}
+	_ = d.store.RecordGuardrailBlock(spaceID, threadRootID, d.redactSecrets(reason))
+	d.notifyUI("guardrail")
+}
+
+func (d *Daemon) redactSecrets(s string) string {
+	if d == nil || s == "" {
+		return s
+	}
+	if tok := strings.TrimSpace(d.cfg.Token); len(tok) >= 8 {
+		s = strings.ReplaceAll(s, tok, "[REDACTED]")
+	}
+	d.tokensMu.RLock()
+	for tok := range d.tokens {
+		if len(tok) >= 8 {
+			s = strings.ReplaceAll(s, tok, "[REDACTED]")
+		}
+	}
+	d.tokensMu.RUnlock()
+	return s
 }
 
 func (d *Daemon) issueMCPToken(role MCPRole, spaceID, workerID string) string {
@@ -236,6 +316,7 @@ func (d *Daemon) setConnected(ok bool, errMsg string, ws *wsConn) {
 	d.lastError = errMsg
 	d.ws = ws
 	d.mu.Unlock()
+	d.notifyUI("connection")
 }
 
 func (d *Daemon) closeWS() {
@@ -247,6 +328,7 @@ func (d *Daemon) closeWS() {
 	if ws != nil {
 		_ = ws.Close()
 	}
+	d.notifyUI("connection")
 }
 
 func (d *Daemon) connectLoop(ctx context.Context) {
@@ -560,6 +642,11 @@ func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicit
 		return msg, nil
 	}
 	if err := d.checkContent(turn.space.ChannelID, body); err != nil {
+		_, threadRootID, _ := turn.originSnapshot()
+		if explicitThreadRootID > 0 {
+			threadRootID = explicitThreadRootID
+		}
+		d.recordGuardrailBlock(turn.space.SpaceID, threadRootID, err.Error())
 		return IrvcMessage{}, err
 	}
 	target, err := d.resolveSpaceTarget(turn, mode, explicitThreadRootID, explicitReplyToID)
@@ -733,6 +820,9 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 		LastError:       d.lastError,
 	}
 	d.mu.RUnlock()
+	if d.uiSrv != nil {
+		st.UIURL = d.uiSrv.URL()
+	}
 	if d.store != nil {
 		if stats, err := d.store.Stats(); err == nil {
 			st.Spaces = stats.Spaces
@@ -991,6 +1081,11 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 		previewBody = caption + "\n" + previewBody
 	}
 	if err := d.checkContent(turn.space.ChannelID, previewBody); err != nil {
+		_, threadRootID, _ := turn.originSnapshot()
+		if req.ThreadRootID > 0 {
+			threadRootID = req.ThreadRootID
+		}
+		d.recordGuardrailBlock(turn.space.SpaceID, threadRootID, err.Error())
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -1100,6 +1195,7 @@ func (d *Daemon) handleSpaceMemoryWrite(w http.ResponseWriter, r *http.Request) 
 	if turn != nil {
 		turn.markHousekeeping()
 	}
+	d.notifyUI("memory")
 	resp := map[string]any{
 		"bytes": total,
 	}
@@ -1163,6 +1259,7 @@ func (d *Daemon) handleSpaceFileWrite(w http.ResponseWriter, r *http.Request) {
 	if turn != nil {
 		turn.markHousekeeping()
 	}
+	d.notifyUI("file")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path":  normRel,
 		"bytes": n,
@@ -1448,6 +1545,7 @@ func (d *Daemon) handleWorkerAsk(w http.ResponseWriter, r *http.Request) {
 		CreatedAt: time.Now().Unix(),
 	}
 	wt.setPendingQuestion(q)
+	d.notifyUI("worker_ask")
 	writeJSON(w, http.StatusOK, map[string]any{
 		"question_id": q.ID,
 		"note":        "Question recorded. End your turn immediately now; the Space coordinator will be woken urgently and will reply in your next turn.",

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,8 +10,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
+	"unicode/utf8"
 )
 
 type HabitatManager struct {
@@ -377,25 +381,53 @@ func ChangedFilesInWorktree(worktreePath string) []string {
 	return out
 }
 
+const gitEmptyTreeHash = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+func isSafeGitRef(ref string) bool {
+	if ref == "" || strings.HasPrefix(ref, "-") {
+		return false
+	}
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		if c <= 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func worktreeBaseCommit(worktreePath string) string {
-	if brOut, err := runGit(worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+	if brOut, _, err := runGitBounded(worktreePath, 1500*time.Millisecond, 4096, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
 		branch := strings.TrimSpace(brOut)
-		if branch != "" && branch != "HEAD" {
-			if baseOut, err := runGit(worktreePath, "config", "--get", fmt.Sprintf("branch.%s.internBase", branch)); err == nil {
-				if sha := strings.TrimSpace(baseOut); sha != "" {
+		if branch != "" && branch != "HEAD" && isSafeGitRef(branch) {
+			if baseOut, _, err := runGitBounded(worktreePath, 1500*time.Millisecond, 4096, "config", "--get", "--", fmt.Sprintf("branch.%s.internBase", branch)); err == nil {
+				if sha := strings.TrimSpace(baseOut); isSafeGitRef(sha) {
 					return sha
 				}
 			}
 		}
 	}
 	for _, candidate := range []string{"origin/HEAD", "main", "master"} {
-		if out, err := runGit(worktreePath, "merge-base", "HEAD", candidate); err == nil {
-			if sha := strings.TrimSpace(out); sha != "" {
+		if out, _, err := runGitBounded(worktreePath, 1500*time.Millisecond, 4096, "merge-base", "HEAD", candidate); err == nil {
+			if sha := strings.TrimSpace(out); isSafeGitRef(sha) {
 				return sha
 			}
 		}
 	}
 	return ""
+}
+
+func resolveWorktreeDiffBase(worktreePath string) string {
+	if base := worktreeBaseCommit(worktreePath); base != "" {
+		if _, _, err := runGitBounded(worktreePath, 1500*time.Millisecond, 4096, "rev-parse", "--verify", "--quiet", base+"^{commit}"); err == nil {
+			return base
+		}
+	}
+	if _, _, err := runGitBounded(worktreePath, 1500*time.Millisecond, 4096, "rev-parse", "--verify", "--quiet", "HEAD"); err == nil {
+		return "HEAD"
+	}
+	// Unborn/empty repository with no commits yet: diff against Git's empty tree hash.
+	return gitEmptyTreeHash
 }
 
 func isPathWithinDir(target, dir string) bool {
@@ -427,4 +459,248 @@ func runGit(dir string, args ...string) (string, error) {
 		return "", fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
 	}
 	return stdout.String(), nil
+}
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	maxBytes  int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	if b.maxBytes <= 0 {
+		return b.buf.Write(p)
+	}
+	rem := b.maxBytes - b.buf.Len()
+	if rem <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		_, _ = b.buf.Write(p[:rem])
+		b.truncated = true
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+func runGitBounded(dir string, timeout time.Duration, maxBytes int, args ...string) (string, bool, error) {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	stdout := &boundedBuffer{maxBytes: maxBytes}
+	stderr := &boundedBuffer{maxBytes: 4096}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	err := cmd.Run()
+	outStr := stdout.buf.String()
+	if stdout.truncated && maxBytes > 0 {
+		outStr = truncateUTF8Bytes(outStr, maxBytes)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.buf.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return outStr, stdout.truncated, fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+	}
+	return outStr, stdout.truncated, nil
+}
+
+func isGitWorktreeDir(worktreePath string) bool {
+	if strings.TrimSpace(worktreePath) == "" {
+		return false
+	}
+	st, err := os.Lstat(filepath.Join(worktreePath, ".git"))
+	if err != nil || st.Mode()&os.ModeSymlink != 0 {
+		return false
+	}
+	return st.IsDir() || st.Mode().IsRegular()
+}
+
+func isSpaceInputsRel(rel string) bool {
+	norm := filepath.ToSlash(strings.TrimPrefix(strings.TrimSpace(rel), "./"))
+	return norm == ".space-inputs" || strings.HasPrefix(norm, ".space-inputs/")
+}
+
+func listUntrackedFilesBounded(worktreePath string, timeout time.Duration, maxBytes int) []string {
+	out, _, err := runGitBounded(worktreePath, timeout, maxBytes, "ls-files", "-z", "--others", "--exclude-standard", "--")
+	if err != nil || out == "" {
+		return nil
+	}
+	parts := strings.Split(out, "\x00")
+	files := make([]string, 0, len(parts))
+	for _, rel := range parts {
+		if rel == "" || isSpaceInputsRel(rel) {
+			continue
+		}
+		files = append(files, rel)
+	}
+	return files
+}
+
+// WorktreeDiffSummary computes a fast, bounded line/file change summary for a worker's git worktree.
+func WorktreeDiffSummary(worktreePath string) (addCount, delCount, changedFiles int) {
+	if !isGitWorktreeDir(worktreePath) {
+		return 0, 0, 0
+	}
+	baseRef := resolveWorktreeDiffBase(worktreePath)
+	return worktreeDiffSummaryWithBase(worktreePath, baseRef)
+}
+
+func worktreeDiffSummaryWithBase(worktreePath, baseRef string) (addCount, delCount, changedFiles int) {
+	seen := map[string]struct{}{}
+	if out, _, err := runGitBounded(worktreePath, 2*time.Second, 128*1024, "-c", "core.quotePath=false", "diff", "--numstat", baseRef, "--"); err == nil {
+		for _, line := range strings.Split(out, "\n") {
+			fields := strings.Split(line, "\t")
+			if len(fields) < 3 {
+				continue
+			}
+			rel := strings.TrimSpace(fields[2])
+			if rel == "" || isSpaceInputsRel(rel) {
+				continue
+			}
+			seen[rel] = struct{}{}
+			if n, err := strconv.Atoi(fields[0]); err == nil && n > 0 {
+				addCount += n
+			}
+			if n, err := strconv.Atoi(fields[1]); err == nil && n > 0 {
+				delCount += n
+			}
+		}
+	}
+	for _, rel := range listUntrackedFilesBounded(worktreePath, 1500*time.Millisecond, 64*1024) {
+		if _, ok := seen[rel]; ok {
+			continue
+		}
+		seen[rel] = struct{}{}
+		full := filepath.Join(worktreePath, filepath.FromSlash(rel))
+		if !isPathWithinDir(full, worktreePath) {
+			continue
+		}
+		if raw, rerr := readNoFollow(full, 64*1024); rerr == nil && utf8.Valid(raw) && !bytes.ContainsRune(raw, 0) {
+			addCount += countTextLines(raw)
+		}
+	}
+	return addCount, delCount, len(seen)
+}
+
+func countTextLines(b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	n := bytes.Count(b, []byte{'\n'})
+	if b[len(b)-1] != '\n' {
+		n++
+	}
+	return n
+}
+
+// WorktreeUnifiedDiff returns a bounded unified diff (committed branch changes + working tree + untracked text files).
+func WorktreeUnifiedDiff(worktreePath string, maxBytes int) (diffText string, truncated bool, addCount, delCount, changedFiles int) {
+	if maxBytes <= 0 {
+		maxBytes = 256 * 1024
+	}
+	if !isGitWorktreeDir(worktreePath) {
+		return "", false, 0, 0, 0
+	}
+	baseRef := resolveWorktreeDiffBase(worktreePath)
+	addCount, delCount, changedFiles = worktreeDiffSummaryWithBase(worktreePath, baseRef)
+	out, trunc, err := runGitBounded(worktreePath, 4*time.Second, maxBytes, "-c", "core.quotePath=false", "diff", "--no-color", baseRef, "--")
+	if err != nil {
+		out = ""
+		trunc = false
+	}
+	var b strings.Builder
+	b.WriteString(out)
+	truncated = trunc
+
+	// Append untracked UTF-8 text files (excluding .space-inputs/) if budget remains.
+	if !truncated && b.Len() < maxBytes {
+		for _, rel := range listUntrackedFilesBounded(worktreePath, 2*time.Second, 64*1024) {
+			full := filepath.Join(worktreePath, filepath.FromSlash(rel))
+			if !isPathWithinDir(full, worktreePath) {
+				continue
+			}
+			raw, rerr := readNoFollow(full, 64*1024)
+			if rerr != nil || !utf8.Valid(raw) || bytes.ContainsRune(raw, 0) {
+				continue
+			}
+			lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			if len(raw) == 0 {
+				lines = nil
+			}
+			var block strings.Builder
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+				block.WriteByte('\n')
+			}
+			fmt.Fprintf(&block, "diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n", rel, rel, rel)
+			if len(lines) > 0 {
+				fmt.Fprintf(&block, "@@ -0,0 +1,%d @@\n", len(lines))
+				for _, l := range lines {
+					block.WriteByte('+')
+					block.WriteString(l)
+					block.WriteByte('\n')
+				}
+			}
+			if b.Len()+block.Len() > maxBytes {
+				rem := maxBytes - b.Len()
+				if rem > 0 {
+					b.WriteString(truncateUTF8Bytes(block.String(), rem))
+				}
+				truncated = true
+				break
+			}
+			b.WriteString(block.String())
+		}
+	}
+	return b.String(), truncated, addCount, delCount, changedFiles
+}
+
+// ListWorkerSpaceInputs lists symlink-free files copied into <worktreePath>/.space-inputs/.
+func ListWorkerSpaceInputs(worktreePath string) []string {
+	if strings.TrimSpace(worktreePath) == "" {
+		return nil
+	}
+	root := filepath.Join(worktreePath, ".space-inputs")
+	st, err := os.Lstat(root)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return nil
+	}
+	var out []string
+	var walk func(dir, prefix string)
+	walk = func(dir, prefix string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if strings.HasPrefix(name, ".tmp-") {
+				continue
+			}
+			full := filepath.Join(dir, name)
+			fst, err := os.Lstat(full)
+			if err != nil || fst.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
+			rel := name
+			if prefix != "" {
+				rel = prefix + "/" + name
+			}
+			if fst.IsDir() {
+				walk(full, rel)
+				continue
+			}
+			if fst.Mode().IsRegular() {
+				out = append(out, rel)
+			}
+		}
+	}
+	walk(root, "")
+	sort.Strings(out)
+	return out
 }
