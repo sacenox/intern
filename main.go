@@ -15,9 +15,9 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]  connect to irvc, drive Space coordinators & workers, and serve MCP over Unix socket
-  mcp [--role coordinator|worker] [--space ID] [--worker ID]                    run the role-scoped stdio MCP server
-  status                                                                        print daemon status as JSON
+  daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE] [--ui-addr ADDR]  connect to irvc, drive Space coordinators & workers, and serve MCP over Unix socket
+  mcp [--role coordinator|worker] [--space ID] [--worker ID]                                     run the role-scoped stdio MCP server
+  status                                                                                         print daemon status as JSON
 
 Global flags:
   --config PATH       config file path (default: $XDG_CONFIG_HOME/intern/config.json)
@@ -28,6 +28,7 @@ Global flags:
 
 Environment:
   INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)
+  INTERN_UI_ADDR      optional loopback address for local web UI (e.g. 127.0.0.1:7842)
 `
 
 type exitError struct {
@@ -80,6 +81,7 @@ func runCLI(args []string) error {
 		model := dfs.String("model", "", "")
 		thoughtLevel := dfs.String("thought-level", "", "")
 		mode := dfs.String("mode", "", "")
+		uiAddr := dfs.String("ui-addr", "", "")
 		if err := dfs.Parse(rest[1:]); err != nil {
 			return err
 		}
@@ -89,6 +91,7 @@ func runCLI(args []string) error {
 		overrides.ACPModel = strings.TrimSpace(*model)
 		overrides.ACPThoughtLevel = strings.TrimSpace(*thoughtLevel)
 		overrides.ACPMode = strings.TrimSpace(*mode)
+		overrides.UIAddr = strings.TrimSpace(*uiAddr)
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {
 			return err

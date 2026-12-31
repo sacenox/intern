@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -26,6 +27,7 @@ type Config struct {
 	ACPMode              string            `json:"acp_mode,omitempty"`
 	SessionIdleTTLSec    int               `json:"session_idle_ttl_sec,omitempty"`
 	MaxConcurrentWorkers int               `json:"max_concurrent_workers,omitempty"`
+	UIAddr               string            `json:"ui_addr,omitempty"`
 	Token                string            `json:"-"`
 }
 
@@ -125,6 +127,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 			cfg.MaxConcurrentWorkers = n
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_UI_ADDR")); v != "" {
+		cfg.UIAddr = v
+	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
 
 	if overrides.IrvcURL != "" {
@@ -151,6 +156,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if overrides.ACPMode != "" {
 		cfg.ACPMode = overrides.ACPMode
 	}
+	if overrides.UIAddr != "" {
+		cfg.UIAddr = overrides.UIAddr
+	}
 
 	cfg.IrvcURL = strings.TrimRight(strings.TrimSpace(cfg.IrvcURL), "/")
 	if cfg.SocketPath == "" {
@@ -174,7 +182,51 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if cfg.MaxConcurrentWorkers <= 0 {
 		cfg.MaxConcurrentWorkers = 6
 	}
+	cfg.UIAddr = strings.TrimSpace(cfg.UIAddr)
+	if cfg.UIAddr != "" {
+		if err := validateLoopbackAddr(cfg.UIAddr); err != nil {
+			return Config{}, fmt.Errorf("invalid ui_addr %q: %w", cfg.UIAddr, err)
+		}
+	}
 	return cfg, nil
+}
+
+// validateLoopbackAddr ensures the local web UI bind address strictly targets loopback
+// (127.0.0.1, ::1, or localhost) with a valid TCP port (0..65535).
+func validateLoopbackAddr(addr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("must be host:port (for example 127.0.0.1:7842): %w", err)
+	}
+	if host == "" {
+		return errors.New("host is required and must be loopback (127.0.0.1, ::1, or localhost)")
+	}
+	if !isStrictTCPPort(portStr, true) {
+		return fmt.Errorf("invalid port %q", portStr)
+	}
+	if host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	return fmt.Errorf("host %q is not loopback; only 127.0.0.1, ::1, or localhost is allowed", host)
+}
+
+func isStrictTCPPort(raw string, allowZero bool) bool {
+	if raw == "" {
+		return false
+	}
+	if raw == "0" {
+		return allowZero
+	}
+	if raw[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(raw)
+	return err == nil && p >= 1 && p <= 65535
 }
 
 func splitCSV(raw string) []string {
