@@ -1,0 +1,677 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+type MCPRole string
+
+const (
+	MCPRoleCoordinator MCPRole = "coordinator"
+	MCPRoleWorker      MCPRole = "worker"
+)
+
+const coordinatorInstructions = CoordinatorContractHeader + `
+
+Turn routing & IRVC tools:
+- Every EVENT header carries turn=<id>. Pass that turn value to intern_reply, intern_upload, intern_react, intern_catchup, intern_history, intern_thread, worker_start, worker_send, worker_answer, and worker_stop.
+- Reply with intern_reply(turn, body, mode?, thread_root_id?, reply_to?). On autonomous worker wakeups, pass thread_root_id or reply_to from the worker's origin when targeting a specific IRVC thread.
+- Upload media with intern_upload(turn, path, caption?, mode?, thread_root_id?, reply_to?).
+- Toggle reactions with intern_react(turn, reaction, message_id?).
+- Everyone in chat sees each post immediately; never send a follow-up message just confirming you replied or uploaded.
+- Autonomous wake turns that only dispatch more work (worker_start / worker_send) or answer a worker (worker_answer) stay quiet automatically—do not spam IRVC.
+- Read worker outputs on demand via worker_read(worker, limit?, offset?); list with worker_list; search with worker_search.
+- Use space_memory_write to maintain concise working memory in MEMORY.md and space_file_write/space_file_read for files/ deliverables.
+- In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details. Never print or ask for INTERN_IRVC_TOKEN.`
+
+const workerInstructions = `You are a delegated intern worker running in an isolated workspace.
+Prompts arrive from the Space coordinator, NOT directly from the human user.
+Execute the requested coding, analysis, or shell work thoroughly inside your workspace, then end your turn with a concise summary of findings, changes, and verification results.
+You have read-only Space tools: space_context(memory_offset?, memory_limit?) and space_file_read(path, offset?, limit?).
+If you are genuinely blocked on a requirement or decision, call worker_ask(question, choices?) and end your turn immediately—the Space coordinator will answer in your next turn.
+You do not post directly to irvc chat and cannot spawn sub-workers.`
+
+// acpTurnRecorder captures streaming text and permission denials for a single ACP turn.
+type acpTurnRecorder struct {
+	mu            sync.Mutex
+	textBuf       strings.Builder
+	textMessageID string
+	textEnded     bool
+	deniedTool    string
+}
+
+func (r *acpTurnRecorder) appendText(messageID, chunk string) {
+	r.mu.Lock()
+	if r.textEnded || messageID != r.textMessageID {
+		r.textBuf.Reset()
+		r.textEnded = false
+		r.textMessageID = messageID
+	}
+	r.textBuf.WriteString(chunk)
+	r.mu.Unlock()
+}
+
+func (r *acpTurnRecorder) endText() {
+	r.mu.Lock()
+	r.textEnded = true
+	r.mu.Unlock()
+}
+
+func (r *acpTurnRecorder) assistantText() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return strings.TrimSpace(r.textBuf.String())
+}
+
+func (r *acpTurnRecorder) markDenied(tool string) {
+	r.mu.Lock()
+	r.deniedTool = tool
+	r.mu.Unlock()
+}
+
+func (r *acpTurnRecorder) denied() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.deniedTool
+}
+
+// acpAgentProc owns a dedicated ACP subprocess for a single Space Coordinator or Worker.
+type acpAgentProc struct {
+	role       MCPRole
+	agentKey   string
+	spaceID    string
+	workerID   string
+	cwd        string
+	spaceDir   string
+	configPath string
+	exePath    string
+	cfg        Config
+	logger     *log.Logger
+
+	mu         sync.Mutex
+	conn       *acpConn
+	sessionID  string
+	loaded     bool
+	lastUsed   time.Time
+	activeRec  *acpTurnRecorder
+	turnCancel context.CancelFunc
+}
+
+func newACPAgentProc(role MCPRole, agentKey, spaceID, workerID, cwd, spaceDir, configPath, exePath string, cfg Config, logger *log.Logger) *acpAgentProc {
+	return &acpAgentProc{
+		role:       role,
+		agentKey:   agentKey,
+		spaceID:    spaceID,
+		workerID:   workerID,
+		cwd:        cwd,
+		spaceDir:   spaceDir,
+		configPath: configPath,
+		exePath:    exePath,
+		cfg:        cfg,
+		logger:     logger,
+		lastUsed:   time.Now(),
+	}
+}
+
+func (p *acpAgentProc) systemPromptText() string {
+	if p.role == MCPRoleWorker {
+		return workerInstructions
+	}
+	return coordinatorInstructions
+}
+
+func (p *acpAgentProc) mcpServersParam() []map[string]any {
+	args := []string{}
+	if strings.TrimSpace(p.configPath) != "" {
+		args = append(args, "--config", p.configPath)
+	}
+	args = append(args,
+		"--socket", p.cfg.SocketPath,
+		"--state-dir", p.cfg.StateDir,
+		"mcp",
+		"--role", string(p.role),
+		"--space", p.spaceID,
+	)
+	if p.workerID != "" {
+		args = append(args, "--worker", p.workerID)
+	}
+	return []map[string]any{
+		{
+			"name":    "intern",
+			"command": p.exePath,
+			"args":    args,
+			"env":     []any{},
+		},
+	}
+}
+
+func (p *acpAgentProc) ensureConnLocked(ctx context.Context) (*acpConn, error) {
+	if p.conn != nil && p.conn.alive() {
+		return p.conn, nil
+	}
+	if p.conn != nil {
+		p.conn.close()
+		p.conn = nil
+	}
+	p.loaded = false
+
+	conn, err := startACPConn(p.cfg.ACPCommand, p.cwd, p.logger, p.handleRequest, p.handleNotify)
+	if err != nil {
+		return nil, err
+	}
+	initCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
+	defer cancel()
+	raw, err := conn.call(initCtx, "initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "intern",
+			"version": "2.0.0",
+		},
+	})
+	if err != nil {
+		conn.close()
+		return nil, err
+	}
+	var res struct {
+		ProtocolVersion   int             `json:"protocolVersion"`
+		AgentCapabilities acpCapabilities `json:"agentCapabilities"`
+		AgentInfo         acpAgentInfo    `json:"agentInfo"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		conn.close()
+		return nil, fmt.Errorf("parse acp initialize result: %w", err)
+	}
+	if res.ProtocolVersion != 1 {
+		conn.close()
+		return nil, fmt.Errorf("acp agent speaks protocol version %d; intern supports version 1", res.ProtocolVersion)
+	}
+	conn.caps = res.AgentCapabilities
+	conn.agentInfo = res.AgentInfo
+	p.conn = conn
+	return conn, nil
+}
+
+func (p *acpAgentProc) sessionMeta(conn *acpConn, method string) map[string]any {
+	if !conn.isAntigravity() || (method != "session/new" && method != "session/resume") {
+		return nil
+	}
+	agMeta := map[string]any{
+		"eagerMcpServers": []string{"intern"},
+	}
+	if conn.usesAntigravitySystemPrompt() {
+		agMeta["systemPrompt"] = map[string]any{
+			"append": p.systemPromptText(),
+		}
+	}
+	return map[string]any{
+		"antigravity": agMeta,
+	}
+}
+
+func (p *acpAgentProc) openSession(ctx context.Context, conn *acpConn, method, sessionID string) (acpSessionState, error) {
+	params := map[string]any{
+		"cwd":        p.cwd,
+		"mcpServers": p.mcpServersParam(),
+	}
+	if sessionID != "" {
+		params["sessionId"] = sessionID
+	}
+	if meta := p.sessionMeta(conn, method); meta != nil {
+		params["_meta"] = meta
+	}
+	callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
+	defer cancel()
+	raw, err := conn.call(callCtx, method, params)
+	if err != nil {
+		return acpSessionState{}, err
+	}
+	var state acpSessionState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		return acpSessionState{}, fmt.Errorf("parse acp %s result: %w", method, err)
+	}
+	if sessionID != "" {
+		state.SessionID = sessionID
+	}
+	if state.SessionID == "" {
+		return acpSessionState{}, fmt.Errorf("acp %s returned no sessionId: %s", method, raw)
+	}
+	return state, nil
+}
+
+// effectiveModeForRole enforces the structural boundary for the Space Coordinator:
+// when running AGY with default acp_mode="auto", the coordinator runs in "default" mode
+// so shell commands and outside-Space edits require permission (and are structurally denied).
+func effectiveModeForRole(role MCPRole, configuredMode string, isAGY bool, state acpSessionState) string {
+	mode := strings.TrimSpace(configuredMode)
+	if role == MCPRoleCoordinator && isAGY && strings.EqualFold(mode, "auto") {
+		if sessionSupportsMode(state, "default") {
+			return "default"
+		}
+	}
+	return mode
+}
+
+func sessionSupportsMode(state acpSessionState, want string) bool {
+	if state.Modes != nil && state.Modes.CurrentModeID == want {
+		return true
+	}
+	for _, opt := range state.ConfigOptions {
+		if opt.Category == "mode" || opt.ID == "mode" {
+			if s, ok := opt.CurrentValue.(string); ok && s == want {
+				return true
+			}
+			// AGY always offers "default" when it exposes a mode config option.
+			return true
+		}
+	}
+	return state.Modes != nil
+}
+
+func (p *acpAgentProc) configureSession(ctx context.Context, conn *acpConn, state acpSessionState) error {
+	mode := effectiveModeForRole(p.role, p.cfg.ACPMode, conn.isAntigravity(), state)
+	for _, want := range []struct{ category, value string }{
+		{"mode", mode},
+		{"model", p.cfg.ACPModel},
+		{"thought_level", p.cfg.ACPThoughtLevel},
+	} {
+		if want.value == "" {
+			continue
+		}
+		method, params, err := sessionSettingCall(state, want.category, want.value)
+		if err != nil {
+			return err
+		}
+		if method == "" {
+			continue
+		}
+		callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
+		raw, err := conn.call(callCtx, method, params)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("apply acp_%s %q: %w", want.category, want.value, err)
+		}
+		if method == "session/set_config_option" {
+			state.applyConfigUpdate(raw)
+		}
+	}
+	return nil
+}
+
+// AcquireSession lazily starts the dedicated ACP subprocess and loads/resumes or creates a session.
+func (p *acpAgentProc) AcquireSession(ctx context.Context, savedSessionID string) (sessionID string, fresh bool, needsPlainInstructions bool, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	conn, err := p.ensureConnLocked(ctx)
+	if err != nil {
+		return "", false, false, err
+	}
+	if savedSessionID != "" && p.loaded && p.sessionID == savedSessionID {
+		p.lastUsed = time.Now()
+		return p.sessionID, false, false, nil
+	}
+	if savedSessionID != "" {
+		if method := conn.restoreMethod(); method != "" {
+			state, restoreErr := p.openSession(ctx, conn, method, savedSessionID)
+			if restoreErr == nil {
+				if err := p.configureSession(ctx, conn, state); err != nil {
+					return "", false, false, err
+				}
+				p.sessionID = savedSessionID
+				p.loaded = true
+				p.lastUsed = time.Now()
+				p.logger.Printf("acp restored session %s with %s (%s)", savedSessionID, method, p.agentKey)
+				return savedSessionID, false, false, nil
+			}
+			if ctx.Err() != nil {
+				return "", false, false, ctx.Err()
+			}
+			p.logger.Printf("acp %s %s failed (%v); creating new session (%s)", method, savedSessionID, restoreErr, p.agentKey)
+		}
+	}
+
+	state, err := p.openSession(ctx, conn, "session/new", "")
+	if err != nil {
+		return "", false, false, err
+	}
+	if err := p.configureSession(ctx, conn, state); err != nil {
+		return "", false, false, err
+	}
+	p.sessionID = state.SessionID
+	p.loaded = true
+	p.lastUsed = time.Now()
+	p.logger.Printf("acp started session %s (%s)", state.SessionID, p.agentKey)
+	return state.SessionID, true, !conn.usesAntigravitySystemPrompt(), nil
+}
+
+// Prompt sends a prompt to the loaded session, capturing assistant text and permission denials.
+func (p *acpAgentProc) Prompt(ctx context.Context, text string) (stopReason, assistantText, deniedTool string, err error) {
+	turnCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	rec := &acpTurnRecorder{}
+	p.mu.Lock()
+	conn := p.conn
+	sessionID := p.sessionID
+	p.activeRec = rec
+	p.turnCancel = cancel
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.activeRec = nil
+		p.turnCancel = nil
+		p.lastUsed = time.Now()
+		p.mu.Unlock()
+	}()
+
+	if conn == nil || sessionID == "" {
+		return "", "", "", fmt.Errorf("acp session not initialized for %s", p.agentKey)
+	}
+
+	start := time.Now()
+	raw, err := conn.call(turnCtx, "session/prompt", map[string]any{
+		"sessionId": sessionID,
+		"prompt":    []map[string]any{{"type": "text", "text": text}},
+	})
+	if turnCtx.Err() != nil {
+		if cerr := conn.notify("session/cancel", map[string]any{"sessionId": sessionID}); cerr != nil {
+			p.logger.Printf("acp session/cancel %s failed: %v", sessionID, cerr)
+		}
+		return "cancelled", rec.assistantText(), rec.denied(), turnCtx.Err()
+	}
+	if err != nil {
+		return "", rec.assistantText(), rec.denied(), err
+	}
+	var res acpPromptResult
+	if err := json.Unmarshal(raw, &res); err != nil {
+		return "", rec.assistantText(), rec.denied(), fmt.Errorf("parse acp session/prompt result: %w", err)
+	}
+	p.logger.Printf("acp turn finished (%s, %s, stop=%s, tokens=%d)",
+		p.agentKey, time.Since(start).Round(time.Millisecond), res.StopReason, res.Usage.TotalTokens)
+	return res.StopReason, rec.assistantText(), rec.denied(), nil
+}
+
+// CancelActive cancels any in-flight turn on this agent process.
+func (p *acpAgentProc) CancelActive() {
+	p.mu.Lock()
+	cancel := p.turnCancel
+	conn := p.conn
+	sessionID := p.sessionID
+	p.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil && conn.alive() && sessionID != "" {
+		_ = conn.notify("session/cancel", map[string]any{"sessionId": sessionID})
+	}
+}
+
+func (p *acpAgentProc) IsBusy() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.activeRec != nil
+}
+
+func (p *acpAgentProc) LastUsed() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.lastUsed
+}
+
+// CloseIdle closes the ACP session cleanly via session/close (if supported) and shuts down the subprocess.
+func (p *acpAgentProc) CloseIdle(ctx context.Context) {
+	p.mu.Lock()
+	conn := p.conn
+	sessionID := p.sessionID
+	loaded := p.loaded
+	p.conn = nil
+	p.loaded = false
+	p.sessionID = ""
+	p.mu.Unlock()
+
+	if conn == nil {
+		return
+	}
+	if conn.alive() && loaded && sessionID != "" && conn.caps.SessionCapabilities.Close != nil {
+		closeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if _, err := conn.call(closeCtx, "session/close", map[string]any{"sessionId": sessionID}); err != nil {
+			p.logger.Printf("acp session/close %s failed: %v", sessionID, err)
+		}
+		cancel()
+	}
+	conn.close()
+	if sessionID != "" {
+		p.logger.Printf("acp closed idle session %s (%s)", sessionID, p.agentKey)
+	}
+}
+
+// Close cancels any active turn and shuts down the ACP subprocess immediately.
+func (p *acpAgentProc) Close() {
+	p.CancelActive()
+	p.mu.Lock()
+	conn := p.conn
+	p.conn = nil
+	p.loaded = false
+	p.mu.Unlock()
+	if conn != nil {
+		conn.close()
+	}
+}
+
+func (p *acpAgentProc) handleNotify(msg acpMessage) {
+	if msg.Method != "session/update" {
+		return
+	}
+	var params acpUpdateParams
+	if json.Unmarshal(msg.Params, &params) != nil {
+		return
+	}
+	p.mu.Lock()
+	rec := p.activeRec
+	p.mu.Unlock()
+	if rec == nil {
+		return
+	}
+	var update struct {
+		SessionUpdate string `json:"sessionUpdate"`
+		MessageID     string `json:"messageId"`
+		Content       struct {
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(params.Update, &update); err != nil && update.SessionUpdate == "" {
+		p.logger.Printf("acp sent invalid session/update: %v", err)
+		return
+	}
+	switch update.SessionUpdate {
+	case "agent_message_chunk":
+		if update.Content.Text != "" {
+			rec.appendText(update.MessageID, update.Content.Text)
+		}
+	case "tool_call":
+		rec.endText()
+	}
+}
+
+func (p *acpAgentProc) handleRequest(msg acpMessage) {
+	p.mu.Lock()
+	conn := p.conn
+	rec := p.activeRec
+	p.mu.Unlock()
+	if conn == nil {
+		return
+	}
+	if msg.Method != "session/request_permission" {
+		_ = conn.replyError(msg.ID, -32601, "method not supported: "+msg.Method)
+		return
+	}
+	var params acpPermissionParams
+	if err := json.Unmarshal(msg.Params, &params); err != nil {
+		_ = conn.replyError(msg.ID, -32602, "invalid permission params: "+err.Error())
+		return
+	}
+	if isAllowedPermissionForRole(p.role, params.ToolCall, p.spaceDir) {
+		replyACPPermission(conn, p.logger, msg.ID, params.Options, "allow_once", "allow_always")
+		return
+	}
+	tool := params.ToolCall.label()
+	p.logger.Printf("acp denied permission request for %s (%s)", tool, p.agentKey)
+	if rec != nil {
+		rec.markDenied(tool)
+	}
+	replyACPPermission(conn, p.logger, msg.ID, params.Options, "reject_once", "reject_always")
+}
+
+func replyACPPermission(conn *acpConn, logger *log.Logger, id json.RawMessage, options []acpOption, kinds ...string) {
+	outcome := map[string]any{"outcome": "cancelled"}
+	if optionID := optionOfKind(options, kinds...); optionID != "" {
+		outcome = map[string]any{"outcome": "selected", "optionId": optionID}
+	}
+	if err := conn.replyResult(id, map[string]any{"outcome": outcome}); err != nil && logger != nil {
+		logger.Printf("acp permission reply failed: %v", err)
+	}
+}
+
+// isAllowedPermissionForRole enforces tool and filesystem permission boundaries per role.
+func isAllowedPermissionForRole(role MCPRole, tc acpToolCall, spaceDir string) bool {
+	if isRoleMCPTool(tc, role) {
+		return true
+	}
+	if role == MCPRoleCoordinator && spaceDir != "" {
+		return isAllowedCoordinatorSpaceFileTool(tc, spaceDir)
+	}
+	return false
+}
+
+func isToolInRole(name string, role MCPRole) bool {
+	tools := toolsForRole(role)
+	return slices.ContainsFunc(tools, func(t mcpTool) bool { return t.Name == name })
+}
+
+func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
+	if tc.Name == "call_mcp_tool" {
+		checkMap := func(m map[string]any) bool {
+			srv, _ := m["ServerName"].(string)
+			if !isInternServerName(srv) {
+				return false
+			}
+			tool, _ := m["ToolName"].(string)
+			return isToolInRole(strings.TrimSpace(tool), role)
+		}
+		if len(tc.Args) > 0 && checkMap(tc.Args) {
+			return true
+		}
+		if len(tc.RawInput) > 0 {
+			var raw map[string]any
+			if json.Unmarshal(tc.RawInput, &raw) == nil && checkMap(raw) {
+				return true
+			}
+		}
+		return false
+	}
+
+	name := tc.Name
+	if name == "" {
+		name = tc.Title
+	}
+	if name == "" {
+		return false
+	}
+	if isToolInRole(name, role) {
+		return true
+	}
+	for _, prefix := range []string{"mcp__intern__", "mcp_intern_", "intern/", "intern_"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			if isToolInRole(rest, role) {
+				return true
+			}
+			// Handle older mcp_intern_reply -> intern_reply form for intern_* tools.
+			if isToolInRole("intern_"+strings.TrimPrefix(rest, "intern_"), role) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+var (
+	readFileToolNames  = []string{"read_file", "view_file", "list_dir", "read", "ls"}
+	writeFileToolNames = []string{"write_file", "edit_file", "write_to_file", "replace_file_content", "multi_replace_file_content", "write", "edit"}
+)
+
+func isAllowedCoordinatorSpaceFileTool(tc acpToolCall, spaceDir string) bool {
+	name := strings.ToLower(strings.TrimSpace(tc.Name))
+	isRead := slices.Contains(readFileToolNames, name)
+	isWrite := slices.Contains(writeFileToolNames, name)
+	if !isRead && !isWrite {
+		return false
+	}
+	pathVal := extractToolPath(tc)
+	if pathVal == "" {
+		return false
+	}
+	var resolved string
+	if filepath.IsAbs(pathVal) {
+		resolved = filepath.Clean(pathVal)
+	} else {
+		resolved = filepath.Clean(filepath.Join(spaceDir, pathVal))
+	}
+	absSpace, err := filepath.Abs(spaceDir)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(resolved)
+	if err != nil {
+		return false
+	}
+	if !isPathWithinDir(absTarget, absSpace) {
+		return false
+	}
+	// Reject symlinks escaping spaceDir.
+	if real, err := filepath.EvalSymlinks(absTarget); err == nil {
+		if realSpace, serr := filepath.EvalSymlinks(absSpace); serr == nil {
+			if !isPathWithinDir(real, realSpace) {
+				return false
+			}
+		}
+	}
+	// Never allow editing AGENTS.md (read-only).
+	if isWrite && absTarget == filepath.Join(absSpace, "AGENTS.md") {
+		return false
+	}
+	return true
+}
+
+func extractToolPath(tc acpToolCall) string {
+	keys := []string{"Path", "path", "TargetFile", "target_file", "filePath", "file_path", "DirectoryPath", "dir"}
+	check := func(m map[string]any) string {
+		for _, k := range keys {
+			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	if len(tc.Args) > 0 {
+		if p := check(tc.Args); p != "" {
+			return p
+		}
+	}
+	if len(tc.RawInput) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(tc.RawInput, &raw) == nil {
+			return check(raw)
+		}
+	}
+	return ""
+}

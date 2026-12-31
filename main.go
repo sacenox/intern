@@ -15,8 +15,8 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]  connect to irvc, drive an ACP agent, and serve MCP over Unix socket
-  mcp                                                                           run the stdio MCP server
+  daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]  connect to irvc, drive Space coordinators & workers, and serve MCP over Unix socket
+  mcp [--role coordinator|worker] [--space ID] [--worker ID]                    run the role-scoped stdio MCP server
   status                                                                        print daemon status as JSON
 
 Global flags:
@@ -95,12 +95,27 @@ func runCLI(args []string) error {
 		}
 		return runDaemon(cfg, configPath)
 	case "mcp":
+		mfs := flag.NewFlagSet("intern mcp", flag.ContinueOnError)
+		roleFlag := mfs.String("role", string(MCPRoleCoordinator), "")
+		spaceFlag := mfs.String("space", "", "")
+		workerFlag := mfs.String("worker", "", "")
+		if err := mfs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		role := MCPRole(strings.ToLower(strings.TrimSpace(*roleFlag)))
+		if role != MCPRoleCoordinator && role != MCPRoleWorker {
+			return fmt.Errorf("invalid --role %q: use \"coordinator\" or \"worker\"", *roleFlag)
+		}
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {
 			return err
 		}
 		client := newDaemonClient(cfg.SocketPath)
-		return runMCP(client, os.Stdin, os.Stdout)
+		return runMCP(client, MCPConfig{
+			Role:     role,
+			SpaceID:  strings.TrimSpace(*spaceFlag),
+			WorkerID: strings.TrimSpace(*workerFlag),
+		}, os.Stdin, os.Stdout)
 	case "status":
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {

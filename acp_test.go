@@ -189,3 +189,65 @@ func TestAssistantTextKeepsFinalMessage(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
+	spaceDir := t.TempDir()
+
+	// Coordinator allowed tools: intern_*, worker_*, space_*, and file ops inside spaceDir (not AGENTS.md).
+	coordCases := []struct {
+		call acpToolCall
+		want bool
+	}{
+		{acpToolCall{Name: "intern_reply"}, true},
+		{acpToolCall{Name: "worker_start"}, true},
+		{acpToolCall{Name: "mcp_intern_worker_start"}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_start"}}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_ask"}}, false},
+		{acpToolCall{Name: "read_file", Args: map[string]any{"Path": spaceDir + "/AGENTS.md"}}, true},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/MEMORY.md"}}, true},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/files/report.md"}}, true},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/AGENTS.md"}}, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": "/tmp/outside.txt"}}, false},
+		{acpToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "ls"}}, false},
+		{acpToolCall{Name: "execute", Title: "intern_x; touch pwned"}, false},
+	}
+	for _, tc := range coordCases {
+		if got := isAllowedPermissionForRole(MCPRoleCoordinator, tc.call, spaceDir); got != tc.want {
+			t.Errorf("coordinator permission(%+v) = %v, want %v", tc.call, got, tc.want)
+		}
+	}
+
+	// Worker allowed MCP tools: ONLY space_context, space_file_read, worker_ask.
+	workerCases := []struct {
+		call acpToolCall
+		want bool
+	}{
+		{acpToolCall{Name: "space_context"}, true},
+		{acpToolCall{Name: "space_file_read"}, true},
+		{acpToolCall{Name: "worker_ask"}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_ask"}}, true},
+		{acpToolCall{Name: "intern_reply"}, false},
+		{acpToolCall{Name: "worker_start"}, false},
+		{acpToolCall{Name: "space_memory_write"}, false},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "intern_reply"}}, false},
+		{acpToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "echo hi"}}, false},
+	}
+	for _, tc := range workerCases {
+		if got := isAllowedPermissionForRole(MCPRoleWorker, tc.call, spaceDir); got != tc.want {
+			t.Errorf("worker permission(%+v) = %v, want %v", tc.call, got, tc.want)
+		}
+	}
+
+	// Effective mode downgrades AGY coordinator from "auto" -> "default", while preserving worker "auto" and explicit "plan".
+	var agyState acpSessionState
+	_ = json.Unmarshal([]byte(`{"sessionId":"s","modes":{"currentModeId":"default"},"configOptions":[{"id":"mode","category":"mode","currentValue":"default"}]}`), &agyState)
+	if got := effectiveModeForRole(MCPRoleCoordinator, "auto", true, agyState); got != "default" {
+		t.Fatalf("coordinator AGY auto mode = %q, want default", got)
+	}
+	if got := effectiveModeForRole(MCPRoleWorker, "auto", true, agyState); got != "auto" {
+		t.Fatalf("worker AGY auto mode = %q, want auto", got)
+	}
+	if got := effectiveModeForRole(MCPRoleCoordinator, "plan", true, agyState); got != "plan" {
+		t.Fatalf("coordinator explicit plan mode = %q, want plan", got)
+	}
+}

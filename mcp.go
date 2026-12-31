@@ -33,15 +33,21 @@ type mcpTool struct {
 	InputSchema any    `json:"inputSchema"`
 }
 
-var turnProperty = map[string]any{
-	"type":        "string",
-	"description": "The turn value copied verbatim from the latest EVENT header",
+type MCPConfig struct {
+	Role     MCPRole
+	SpaceID  string
+	WorkerID string
 }
 
-var mcpTools = []mcpTool{
+var turnProperty = map[string]any{
+	"type":        "string",
+	"description": "The turn value copied verbatim from the latest EVENT header (optional when running inside a scoped Space MCP session)",
+}
+
+var coordinatorMCPTools = []mcpTool{
 	{
 		Name:        "intern_reply",
-		Description: "Send a Markdown message to irvc and mark the channel read. Channel replies automatically thread under the requesting message; DM quoting and shared-channel privacy checks are enforced automatically.",
+		Description: "Send a Markdown message to this Space's irvc channel/DM and mark it read. Supports explicit thread_root_id or reply_to for autonomous worker wakeups. Enforces privacy guardrails.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -52,28 +58,32 @@ var mcpTools = []mcpTool{
 					"enum":        []string{"direct", "thread"},
 					"description": "Reply placement for top-level DMs: \"direct\" (default, inline) or \"thread\" (open a work thread). Channel replies and existing threads always stay threaded automatically.",
 				},
-				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
+				"thread_root_id": map[string]any{"type": "integer", "description": "Optional explicit IRVC thread root message id (useful on autonomous wakeups)"},
+				"reply_to":       map[string]any{"type": "integer", "description": "Optional explicit IRVC message id to quote/reply to"},
+				"channel_id":     map[string]any{"type": "integer", "description": "Optional channel id (must match this Space's channel)"},
 			},
-			"required": []string{"turn", "body"},
+			"required": []string{"body"},
 		},
 	},
 	{
 		Name:        "intern_upload",
-		Description: "Upload an image or video file to irvc with an optional caption. Defaults to a work thread on the requesting message in shared channels and enforces shared-channel privacy checks.",
+		Description: "Upload an image or video file to this Space's irvc channel/DM with an optional caption. Enforces shared-channel privacy checks.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"turn":    turnProperty,
-				"path":    map[string]any{"type": "string", "description": "Absolute local file path"},
+				"path":    map[string]any{"type": "string", "description": "File path (relative to Space files/ or absolute)"},
 				"caption": map[string]any{"type": "string", "description": "Optional text caption"},
 				"mode": map[string]any{
 					"type":        "string",
 					"enum":        []string{"thread", "direct"},
 					"description": "Placement for top-level requests (defaults to \"thread\" in shared channels, \"direct\" in DMs)",
 				},
-				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
+				"thread_root_id": map[string]any{"type": "integer", "description": "Optional explicit IRVC thread root message id"},
+				"reply_to":       map[string]any{"type": "integer", "description": "Optional explicit IRVC message id to quote/reply to"},
+				"channel_id":     map[string]any{"type": "integer", "description": "Optional channel id (must match this Space's channel)"},
 			},
-			"required": []string{"turn", "path"},
+			"required": []string{"path"},
 		},
 	},
 	{
@@ -86,37 +96,35 @@ var mcpTools = []mcpTool{
 				"reaction":   map[string]any{"type": "string", "description": "Unicode emoji (such as 👍) or custom :name: emoji"},
 				"message_id": map[string]any{"type": "integer", "description": "Optional message id (defaults to the triggering message)"},
 			},
-			"required": []string{"turn", "reaction"},
+			"required": []string{"reaction"},
 		},
 	},
 	{
 		Name:        "intern_catchup",
-		Description: "Read unread messages and active thread replies in an irvc channel or DM since intern last saw it.",
+		Description: "Read unread messages and active thread replies in this Space's irvc channel or DM since intern last saw it.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"turn":       turnProperty,
-				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
+				"channel_id": map[string]any{"type": "integer", "description": "Optional channel id (defaults to this Space's channel)"},
 				"since":      map[string]any{"type": "integer", "description": "Optional message id override instead of stored last-seen cursor"},
 				"limit":      map[string]any{"type": "integer", "description": "Optional max top-level messages to return (up to 500)"},
 				"peek":       map[string]any{"type": "boolean", "description": "If true, read without advancing the stored cursor"},
 			},
-			"required": []string{"turn"},
 		},
 	},
 	{
 		Name:        "intern_history",
-		Description: "Read recent messages from an irvc channel or DM.",
+		Description: "Read recent messages from this Space's irvc channel or DM.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"turn":       turnProperty,
-				"channel_id": map[string]any{"type": "integer", "description": "Optional channel or DM id (defaults to the active request channel)"},
+				"channel_id": map[string]any{"type": "integer", "description": "Optional channel id (defaults to this Space's channel)"},
 				"limit":      map[string]any{"type": "integer", "description": "Number of recent messages (default 30, max 500)"},
 				"before":     map[string]any{"type": "integer", "description": "Optional message id cursor for older messages"},
 				"since":      map[string]any{"type": "integer", "description": "Optional message id floor to return only newer messages"},
 			},
-			"required": []string{"turn"},
 		},
 	},
 	{
@@ -128,7 +136,6 @@ var mcpTools = []mcpTool{
 				"turn":       turnProperty,
 				"message_id": map[string]any{"type": "integer", "description": "Optional root message id (defaults to the active thread or triggering message)"},
 			},
-			"required": []string{"turn"},
 		},
 	},
 	{
@@ -141,15 +148,239 @@ var mcpTools = []mcpTool{
 	},
 	{
 		Name:        "intern_status",
-		Description: "Return intern daemon connection state, bot identity, repos directory, and active session count.",
+		Description: "Return intern daemon connection state, bot identity, repos directory, spaces, active workers, and session count.",
 		InputSchema: map[string]any{
 			"type":       "object",
 			"properties": map[string]any{},
 		},
 	},
+	{
+		Name:        "space_context",
+		Description: "Read this Space's metadata, scope, discovered repositories, paginated MEMORY.md, and files/ listing.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"memory_offset": map[string]any{"type": "integer", "description": "Byte offset into MEMORY.md (default 0)"},
+				"memory_limit":  map[string]any{"type": "integer", "description": "Max bytes of MEMORY.md to return (default 65536, max 262144)"},
+			},
+		},
+	},
+	{
+		Name:        "space_memory_write",
+		Description: "Write or append to this Space's durable MEMORY.md (soft warning at 24 KB, hard cap 256 KB).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"content": map[string]any{"type": "string", "description": "UTF-8 Markdown content"},
+				"mode": map[string]any{
+					"type":        "string",
+					"enum":        []string{"replace", "append"},
+					"description": "Write mode: \"replace\" (default) or \"append\"",
+				},
+			},
+			"required": []string{"content"},
+		},
+	},
+	{
+		Name:        "space_file_read",
+		Description: "Read a UTF-8 text file from this Space's files/ folder with optional offset/limit pagination.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":   map[string]any{"type": "string", "description": "Relative path inside files/"},
+				"offset": map[string]any{"type": "integer", "description": "Byte offset (default 0)"},
+				"limit":  map[string]any{"type": "integer", "description": "Max bytes (default 65536, max 262144)"},
+			},
+			"required": []string{"path"},
+		},
+	},
+	{
+		Name:        "space_file_write",
+		Description: "Write a UTF-8 text/Markdown artifact into this Space's files/ folder.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":    map[string]any{"type": "string", "description": "Relative path inside files/"},
+				"content": map[string]any{"type": "string", "description": "UTF-8 file content"},
+			},
+			"required": []string{"path", "content"},
+		},
+	},
+	{
+		Name:        "worker_start",
+		Description: "Spawn an isolated worker in a git worktree (when project is specified) or empty scratch folder (when project is omitted) and enroll it in the Space's automatic_wait. Parallel calls batch into a single wake when all finish.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"turn":    turnProperty,
+				"title":   map[string]any{"type": "string", "description": "Short topic title for this reusable worker (e.g. \"fix-ws-reconnect\")"},
+				"prompt":  map[string]any{"type": "string", "description": "Detailed task instructions for the worker"},
+				"project": map[string]any{"type": "string", "description": "Optional repository name directly under repos_dir; creates an isolated git worktree"},
+				"files": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional relative file paths from Space files/ to copy into the worker's .space-inputs/",
+				},
+			},
+			"required": []string{"title", "prompt"},
+		},
+	},
+	{
+		Name:        "worker_send",
+		Description: "Send a follow-up message to an existing non-archived worker and enroll it in the Space's automatic_wait.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"turn":    turnProperty,
+				"worker":  map[string]any{"type": "string", "description": "Worker ID"},
+				"message": map[string]any{"type": "string", "description": "Follow-up instructions or feedback"},
+				"files": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional relative file paths from Space files/ to copy into the worker's .space-inputs/",
+				},
+			},
+			"required": []string{"worker", "message"},
+		},
+	},
+	{
+		Name:        "worker_read",
+		Description: "Read a worker's transcript with byte budgeting (default 3 latest messages, max 4 KB/msg, 20 KB total).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"worker": map[string]any{"type": "string", "description": "Worker ID"},
+				"limit":  map[string]any{"type": "integer", "description": "Max messages to return (default 3, max 50)"},
+				"offset": map[string]any{"type": "integer", "description": "Offset from most recent message (default 0)"},
+			},
+			"required": []string{"worker"},
+		},
+	},
+	{
+		Name:        "worker_list",
+		Description: "List workers in this Space with state, project, branch, pending question, and 1-line summary.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"include_archived": map[string]any{"type": "boolean", "description": "Include archived workers (default false)"},
+			},
+		},
+	},
+	{
+		Name:        "worker_search",
+		Description: "Search open and archived workers in this Space by text query and/or changed file substring.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"query": map[string]any{"type": "string", "description": "Substring to match in title, project, summary, or messages"},
+				"file":  map[string]any{"type": "string", "description": "Substring to match in changed files in a worker's git worktree"},
+			},
+		},
+	},
+	{
+		Name:        "worker_answer",
+		Description: "Answer a worker's pending worker_ask question and re-enroll the worker in the Space's automatic_wait.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"turn":        turnProperty,
+				"worker":      map[string]any{"type": "string", "description": "Worker ID"},
+				"question_id": map[string]any{"type": "string", "description": "Pending question ID"},
+				"answer":      map[string]any{"type": "string", "description": "Answer text for the worker"},
+			},
+			"required": []string{"worker", "question_id", "answer"},
+		},
+	},
+	{
+		Name:        "worker_stop",
+		Description: "Cancel an active worker's current turn.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"turn":   turnProperty,
+				"worker": map[string]any{"type": "string", "description": "Worker ID"},
+			},
+			"required": []string{"worker"},
+		},
+	},
+	{
+		Name:        "worker_archive",
+		Description: "Archive an idle/stopped/failed worker and clean up its worktree or scratch directory safely. Refuses if active or waiting.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"worker": map[string]any{"type": "string", "description": "Worker ID"},
+			},
+			"required": []string{"worker"},
+		},
+	},
 }
 
-func runMCP(client *DaemonClient, in io.Reader, out io.Writer) error {
+var workerMCPTools = []mcpTool{
+	{
+		Name:        "space_context",
+		Description: "Read-only view of this Space's name, scope, brief summary, paginated MEMORY.md, and files/ listing.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"memory_offset": map[string]any{"type": "integer", "description": "Byte offset into MEMORY.md (default 0)"},
+				"memory_limit":  map[string]any{"type": "integer", "description": "Max bytes of MEMORY.md to return (default 65536, max 262144)"},
+			},
+		},
+	},
+	{
+		Name:        "space_file_read",
+		Description: "Read a UTF-8 text file from this Space's files/ folder with optional offset/limit pagination.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"path":   map[string]any{"type": "string", "description": "Relative path inside files/"},
+				"offset": map[string]any{"type": "integer", "description": "Byte offset (default 0)"},
+				"limit":  map[string]any{"type": "integer", "description": "Max bytes (default 65536, max 262144)"},
+			},
+			"required": []string{"path"},
+		},
+	},
+	{
+		Name:        "worker_ask",
+		Description: "Ask the Space coordinator a question when blocked on a requirement or decision. Immediately wakes the coordinator; end your turn right after calling this.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"question": map[string]any{"type": "string", "description": "Clear, concise question for the Space coordinator"},
+				"choices": map[string]any{
+					"type":        "array",
+					"items":       map[string]any{"type": "string"},
+					"description": "Optional concrete options to choose from",
+				},
+			},
+			"required": []string{"question"},
+		},
+	},
+}
+
+// Keep mcpTools alias referencing coordinator tools for backward compatibility.
+var mcpTools = coordinatorMCPTools
+
+func toolsForRole(role MCPRole) []mcpTool {
+	if role == MCPRoleWorker {
+		return workerMCPTools
+	}
+	return coordinatorMCPTools
+}
+
+func mcpInstructionsForRole(role MCPRole) string {
+	if role == MCPRoleWorker {
+		return workerInstructions
+	}
+	return coordinatorInstructions
+}
+
+func runMCP(client *DaemonClient, cfg MCPConfig, in io.Reader, out io.Writer) error {
+	if cfg.Role == "" {
+		cfg.Role = MCPRoleCoordinator
+	}
+	scopedClient := client.withScope(cfg.Role, cfg.SpaceID, cfg.WorkerID)
 	sc := bufio.NewScanner(in)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(out)
@@ -171,7 +402,7 @@ func runMCP(client *DaemonClient, in io.Reader, out io.Writer) error {
 		if len(req.ID) == 0 || string(req.ID) == "null" {
 			continue
 		}
-		resp := handleMCPRequest(client, req)
+		resp := handleMCPRequest(scopedClient, cfg, req)
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}
@@ -179,7 +410,10 @@ func runMCP(client *DaemonClient, in io.Reader, out io.Writer) error {
 	return sc.Err()
 }
 
-func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
+func handleMCPRequest(client *DaemonClient, cfg MCPConfig, req rpcRequest) rpcResponse {
+	if cfg.Role == "" {
+		cfg.Role = MCPRoleCoordinator
+	}
 	switch req.Method {
 	case "initialize":
 		var params struct {
@@ -196,7 +430,8 @@ func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
 			Result: map[string]any{
 				"protocolVersion": proto,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "intern", "version": "0.2.0"},
+				"serverInfo":      map[string]any{"name": "intern", "version": "0.3.0"},
+				"instructions":    mcpInstructionsForRole(cfg.Role),
 			},
 		}
 	case "ping":
@@ -205,7 +440,7 @@ func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": mcpTools},
+			Result:  map[string]any{"tools": toolsForRole(cfg.Role)},
 		}
 	case "tools/call":
 		var params struct {
@@ -219,7 +454,7 @@ func handleMCPRequest(client *DaemonClient, req rpcRequest) rpcResponse {
 				Error:   &rpcError{Code: -32602, Message: "invalid params"},
 			}
 		}
-		text, isErr := callMCPTool(client, params.Name, params.Arguments)
+		text, isErr := callMCPTool(client, cfg.Role, params.Name, params.Arguments)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -244,7 +479,13 @@ func deliveryResult(msg IrvcMessage) map[string]any {
 	}
 }
 
-func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (string, bool) {
+func callMCPTool(client *DaemonClient, role MCPRole, name string, rawArgs json.RawMessage) (string, bool) {
+	if role == "" {
+		role = MCPRoleCoordinator
+	}
+	if !isToolInRole(name, role) {
+		return fmt.Sprintf("tool %q is not available for role %q", name, role), true
+	}
 	if len(rawArgs) == 0 {
 		rawArgs = json.RawMessage("{}")
 	}
@@ -254,31 +495,37 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 	if err := json.Unmarshal(rawArgs, &routing); err != nil {
 		return err.Error(), true
 	}
-	client = client.withTurn(routing.Turn)
+	if routing.Turn != "" {
+		client = client.withTurn(routing.Turn)
+	}
 	var out any
 	var err error
 	switch name {
 	case "intern_reply":
 		var args struct {
-			ChannelID int64  `json:"channel_id"`
-			Body      string `json:"body"`
-			Mode      string `json:"mode"`
+			ChannelID    int64  `json:"channel_id"`
+			Body         string `json:"body"`
+			Mode         string `json:"mode"`
+			ThreadRootID int64  `json:"thread_root_id"`
+			ReplyTo      int64  `json:"reply_to"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
 			var msg IrvcMessage
-			msg, err = client.Reply(args.ChannelID, args.Body, args.Mode)
+			msg, err = client.Reply(args.ChannelID, args.Body, args.Mode, args.ThreadRootID, args.ReplyTo)
 			out = deliveryResult(msg)
 		}
 	case "intern_upload":
 		var args struct {
-			ChannelID int64  `json:"channel_id"`
-			Path      string `json:"path"`
-			Caption   string `json:"caption"`
-			Mode      string `json:"mode"`
+			ChannelID    int64  `json:"channel_id"`
+			Path         string `json:"path"`
+			Caption      string `json:"caption"`
+			Mode         string `json:"mode"`
+			ThreadRootID int64  `json:"thread_root_id"`
+			ReplyTo      int64  `json:"reply_to"`
 		}
 		if err = json.Unmarshal(rawArgs, &args); err == nil {
 			var msg IrvcMessage
-			_, msg, err = client.Upload(args.ChannelID, args.Path, args.Caption, args.Mode)
+			_, msg, err = client.Upload(args.ChannelID, args.Path, args.Caption, args.Mode, args.ThreadRootID, args.ReplyTo)
 			out = deliveryResult(msg)
 		}
 	case "intern_react":
@@ -331,6 +578,113 @@ func callMCPTool(client *DaemonClient, name string, rawArgs json.RawMessage) (st
 		out, err = client.Channels()
 	case "intern_status":
 		out, err = client.Status()
+	case "space_context":
+		var args struct {
+			MemoryOffset int `json:"memory_offset"`
+			MemoryLimit  int `json:"memory_limit"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.SpaceContext(args.MemoryOffset, args.MemoryLimit)
+		}
+	case "space_memory_write":
+		var args struct {
+			Content string `json:"content"`
+			Mode    string `json:"mode"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.SpaceMemoryWrite(args.Content, args.Mode)
+		}
+	case "space_file_read":
+		var args struct {
+			Path   string `json:"path"`
+			Offset int    `json:"offset"`
+			Limit  int    `json:"limit"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.SpaceFileRead(args.Path, args.Offset, args.Limit)
+		}
+	case "space_file_write":
+		var args struct {
+			Path    string `json:"path"`
+			Content string `json:"content"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.SpaceFileWrite(args.Path, args.Content)
+		}
+	case "worker_start":
+		var args struct {
+			Title   string   `json:"title"`
+			Prompt  string   `json:"prompt"`
+			Project string   `json:"project"`
+			Files   []string `json:"files"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerStart(args.Title, args.Prompt, args.Project, args.Files)
+		}
+	case "worker_send":
+		var args struct {
+			Worker  string   `json:"worker"`
+			Message string   `json:"message"`
+			Files   []string `json:"files"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerSend(args.Worker, args.Message, args.Files)
+		}
+	case "worker_read":
+		var args struct {
+			Worker string `json:"worker"`
+			Limit  int    `json:"limit"`
+			Offset int    `json:"offset"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerRead(args.Worker, args.Limit, args.Offset)
+		}
+	case "worker_list":
+		var args struct {
+			IncludeArchived bool `json:"include_archived"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerList(args.IncludeArchived)
+		}
+	case "worker_search":
+		var args struct {
+			Query string `json:"query"`
+			File  string `json:"file"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerSearch(args.Query, args.File)
+		}
+	case "worker_answer":
+		var args struct {
+			Worker     string `json:"worker"`
+			QuestionID string `json:"question_id"`
+			Answer     string `json:"answer"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerAnswer(args.Worker, args.QuestionID, args.Answer)
+		}
+	case "worker_stop":
+		var args struct {
+			Worker string `json:"worker"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerStop(args.Worker)
+		}
+	case "worker_archive":
+		var args struct {
+			Worker string `json:"worker"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerArchive(args.Worker)
+		}
+	case "worker_ask":
+		var args struct {
+			Question string   `json:"question"`
+			Choices  []string `json:"choices"`
+		}
+		if err = json.Unmarshal(rawArgs, &args); err == nil {
+			out, err = client.WorkerAsk(args.Question, args.Choices)
+		}
 	default:
 		return fmt.Sprintf("unknown tool %q", name), true
 	}
