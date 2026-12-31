@@ -495,7 +495,9 @@ type acpProcSnapshot struct {
 }
 
 func (p *acpAgentProc) ProcSnapshot() (acpProcSnapshot, bool) {
-	p.mu.Lock()
+	if !p.mu.TryLock() {
+		return acpProcSnapshot{}, false
+	}
 	defer p.mu.Unlock()
 	if p.conn == nil || !p.conn.alive() {
 		return acpProcSnapshot{}, false

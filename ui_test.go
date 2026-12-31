@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -120,12 +121,17 @@ func TestValidateLoopbackAddrAndConfig(t *testing.T) {
 		"0.0.0.0:7842",
 		"[::]:7842",
 		":7842",
+		"127.0.0.2:7842",
+		"[::ffff:127.0.0.1]:7842",
+		"[::1%lo]:7842",
 		"192.168.1.5:7842",
 		"10.0.0.1:7842",
 		"hulk:7842",
 		"evil.com:7842",
 		"127.0.0.1",
 		"127.0.0.1:-1",
+		"127.0.0.1:+7842",
+		"127.0.0.1:07842",
 		"127.0.0.1:99999",
 	}
 	for _, addr := range invalid {
@@ -159,8 +165,24 @@ func TestUISecurityHostAndCSRF(t *testing.T) {
 
 	handler := uiSrv.Handler()
 
-	// Host DNS-rebinding rejection
-	for _, badHost := range []string{"evil.com:7842", "127.0.0.1.evil.com:7842", "192.168.1.10:7842", "0.0.0.0:7842", ""} {
+	// Host DNS-rebinding & port validation rejection
+	for _, badHost := range []string{
+		"evil.com:" + uiSrv.boundPort,
+		"127.0.0.1.evil.com:" + uiSrv.boundPort,
+		"192.168.1.10:" + uiSrv.boundPort,
+		"0.0.0.0:" + uiSrv.boundPort,
+		"127.0.0.1:9999",
+		"localhost:9999",
+		"[::1]:9999",
+		"127.0.0.1",
+		"localhost",
+		"[::1]",
+		" 127.0.0.1:" + uiSrv.boundPort,
+		"127.0.0.1:" + uiSrv.boundPort + " ",
+		"127.0.0.1:+" + uiSrv.boundPort,
+		"127.0.0.1:0" + uiSrv.boundPort,
+		"",
+	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/snapshot", nil)
 		req.Host = badHost
 		rec := httptest.NewRecorder()
@@ -170,7 +192,7 @@ func TestUISecurityHostAndCSRF(t *testing.T) {
 		}
 	}
 
-	for _, goodHost := range []string{"127.0.0.1:" + uiSrv.boundPort, "localhost:" + uiSrv.boundPort, "[::1]:" + uiSrv.boundPort} {
+	for _, goodHost := range []string{"127.0.0.1:" + uiSrv.boundPort, "localhost:" + uiSrv.boundPort, "LOCALHOST:" + uiSrv.boundPort, "[::1]:" + uiSrv.boundPort} {
 		req := httptest.NewRequest(http.MethodGet, "/api/snapshot", nil)
 		req.Host = goodHost
 		rec := httptest.NewRecorder()
@@ -178,24 +200,54 @@ func TestUISecurityHostAndCSRF(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Errorf("Host=%q: got %d, want 200", goodHost, rec.Code)
 		}
+		if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+			t.Errorf("unexpected CORS header on /api/snapshot: %q", acao)
+		}
+	}
+
+	// Cross-site / same-site browser probes to GET /api/* must be rejected; same-origin & none allowed
+	for _, badSFS := range []string{"cross-site", "same-site"} {
+		for _, path := range []string{"/api/snapshot", "/api/events"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.Host = "127.0.0.1:" + uiSrv.boundPort
+			req.Header.Set("Sec-Fetch-Site", badSFS)
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Errorf("GET %s Sec-Fetch-Site=%q: got %d, want 403", path, badSFS, rec.Code)
+			}
+		}
+	}
+	for _, goodSFS := range []string{"same-origin", "none"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/snapshot", nil)
+		req.Host = "127.0.0.1:" + uiSrv.boundPort
+		req.Header.Set("Sec-Fetch-Site", goodSFS)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET /api/snapshot Sec-Fetch-Site=%q: got %d, want 200", goodSFS, rec.Code)
+		}
 	}
 
 	// CSRF rejection on mutations
 	csrfBad := []struct {
 		name   string
+		host   string
 		origin string
 		sfs    string
 	}{
-		{"no headers", "", ""},
-		{"evil origin", "http://evil.com", ""},
-		{"wrong port origin", "http://127.0.0.1:9999", ""},
-		{"https origin", "https://127.0.0.1:" + uiSrv.boundPort, ""},
-		{"cross-site sec-fetch-site", "http://127.0.0.1:" + uiSrv.boundPort, "cross-site"},
-		{"same-site sec-fetch-site", "", "same-site"},
+		{"no headers", "127.0.0.1:" + uiSrv.boundPort, "", ""},
+		{"evil origin", "127.0.0.1:" + uiSrv.boundPort, "http://evil.com", ""},
+		{"wrong port origin", "127.0.0.1:" + uiSrv.boundPort, "http://127.0.0.1:9999", ""},
+		{"host mismatch origin", "localhost:" + uiSrv.boundPort, "http://127.0.0.1:" + uiSrv.boundPort, ""},
+		{"null origin", "127.0.0.1:" + uiSrv.boundPort, "null", ""},
+		{"https origin", "127.0.0.1:" + uiSrv.boundPort, "https://127.0.0.1:" + uiSrv.boundPort, ""},
+		{"cross-site sec-fetch-site", "127.0.0.1:" + uiSrv.boundPort, "http://127.0.0.1:" + uiSrv.boundPort, "cross-site"},
+		{"same-site sec-fetch-site", "127.0.0.1:" + uiSrv.boundPort, "", "same-site"},
 	}
 	for _, tc := range csrfBad {
 		req := httptest.NewRequest(http.MethodPut, "/api/spaces/ch-1/memory", strings.NewReader(`{"content":"x"}`))
-		req.Host = "127.0.0.1:" + uiSrv.boundPort
+		req.Host = tc.host
 		if tc.origin != "" {
 			req.Header.Set("Origin", tc.origin)
 		}
@@ -207,6 +259,26 @@ func TestUISecurityHostAndCSRF(t *testing.T) {
 		if rec.Code != http.StatusForbidden {
 			t.Errorf("CSRF case %q: got %d, want 403", tc.name, rec.Code)
 		}
+	}
+
+	// Duplicate Origin or Sec-Fetch-Site headers must be rejected
+	dupReq := httptest.NewRequest(http.MethodPut, "/api/spaces/ch-1/memory", strings.NewReader(`{"content":"x"}`))
+	dupReq.Host = "127.0.0.1:" + uiSrv.boundPort
+	dupReq.Header.Add("Origin", "http://127.0.0.1:"+uiSrv.boundPort)
+	dupReq.Header.Add("Origin", "http://evil.com")
+	dupRec := httptest.NewRecorder()
+	handler.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusForbidden {
+		t.Errorf("duplicate Origin: got %d, want 403", dupRec.Code)
+	}
+
+	// Index serves CSP header locking down external origins
+	idxReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	idxReq.Host = "127.0.0.1:" + uiSrv.boundPort
+	idxRec := httptest.NewRecorder()
+	handler.ServeHTTP(idxRec, idxReq)
+	if csp := idxRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'self'") {
+		t.Errorf("expected strict CSP header on /, got %q", csp)
 	}
 
 	// Valid Origin passes CSRF (reaches 404 for unknown space)
@@ -631,5 +703,218 @@ func TestUIWorkerDetailDiffAndActions(t *testing.T) {
 	}
 	if !hasGuardrail || !hasInbox {
 		t.Fatalf("expected both guardrail and irvc_message in activity, got %+v", actData.Items)
+	}
+}
+
+func TestUISecretNonLeakage(t *testing.T) {
+	d, uiSrv, cleanup := newTestUIDaemon(t)
+	defer cleanup()
+
+	mcpTok := d.issueMCPToken(MCPRoleWorker, "ch-54", "w-sec")
+	irvcTok := d.cfg.Token
+
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 54, Type: "text", Name: "irvc-dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.setConnected(false, "upstream failed with "+irvcTok+" and "+mcpTok, nil)
+	d.recordGuardrailBlock(sp.SpaceID, 10, "leaked "+irvcTok+" and "+mcpTok)
+
+	// /api/snapshot must scrub both tokens
+	snapResp, err := http.Get(uiSrv.URL() + "/api/snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapBody, _ := io.ReadAll(snapResp.Body)
+	snapResp.Body.Close()
+	if strings.Contains(string(snapBody), irvcTok) || strings.Contains(string(snapBody), mcpTok) {
+		t.Fatalf("snapshot leaked secret token: %s", snapBody)
+	}
+
+	// /api/spaces/*/activity must scrub both tokens
+	actResp, err := http.Get(uiSrv.URL() + "/api/spaces/" + sp.SpaceID + "/activity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actBody, _ := io.ReadAll(actResp.Body)
+	actResp.Body.Close()
+	if strings.Contains(string(actBody), irvcTok) || strings.Contains(string(actBody), mcpTok) {
+		t.Fatalf("activity leaked secret token: %s", actBody)
+	}
+
+	// Error responses must also scrub tokens
+	errResp, err := http.Get(uiSrv.URL() + "/api/workers/" + mcpTok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errBody, _ := io.ReadAll(errResp.Body)
+	errResp.Body.Close()
+	if strings.Contains(string(errBody), mcpTok) {
+		t.Fatalf("error response leaked MCP token: %s", errBody)
+	}
+}
+
+func TestUIStopAllStopsWaitingAnswerAndReconcilesWait(t *testing.T) {
+	d, uiSrv, cleanup := newTestUIDaemon(t)
+	defer cleanup()
+
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 55, Type: "text", Name: "ops"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wk, err := d.runtime.StartWorker(sp.SpaceID, nil, "Ask worker", "do work", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claimed, err := d.store.ClaimNextTurn(TargetWorker, wk.ID)
+	if err != nil || len(claimed) == 0 {
+		t.Fatalf("claim turn: %v", err)
+	}
+	pq := &PendingQuestion{ID: "q-stopall", Question: "Proceed?", CreatedAt: time.Now().Unix()}
+	if _, _, err := d.store.CompleteWorkerTurn(wk.ID, []int64{claimed[0].ID}, WorkerStateWaitingAnswer, "", "Asked", "", pq); err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ := http.NewRequest(http.MethodPost, uiSrv.URL()+"/api/spaces/"+sp.SpaceID+"/stop-all", bytes.NewReader([]byte(`{}`)))
+	req.Header.Set("Origin", uiSrv.URL())
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out struct {
+		Stopped []string `json:"stopped"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || len(out.Stopped) != 1 || out.Stopped[0] != wk.ID {
+		t.Fatalf("expected stop-all to stop waiting_answer worker, got %d %+v", resp.StatusCode, out)
+	}
+	after, err := d.store.GetWorker(wk.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.State != WorkerStateStopped || after.PendingQuestion != nil {
+		t.Fatalf("expected worker stopped with cleared question, got %+v", after)
+	}
+}
+
+func TestWorktreeDiffEdgeCases(t *testing.T) {
+	// 1. Missing/cleaned directory returns zeros safely
+	if a, d, f := WorktreeDiffSummary(filepath.Join(t.TempDir(), "missing")); a != 0 || d != 0 || f != 0 {
+		t.Fatalf("expected zeros for missing dir, got %d %d %d", a, d, f)
+	}
+
+	// 2. Unborn/empty git repo with staged + untracked files (including space in name)
+	unborn := filepath.Join(t.TempDir(), "unborn")
+	if err := os.MkdirAll(unborn, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(unborn, "init"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unborn, "staged.txt"), []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(unborn, "add", "staged.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(unborn, "file with space.txt"), []byte("hello world\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffText, _, addC, delC, changedFiles := WorktreeUnifiedDiff(unborn, 64*1024)
+	if changedFiles != 2 || addC != 3 || delC != 0 {
+		t.Fatalf("unborn repo summary mismatch: add=%d del=%d files=%d\ndiff:\n%s", addC, delC, changedFiles, diffText)
+	}
+	if !strings.Contains(diffText, "staged.txt") || !strings.Contains(diffText, "file with space.txt") {
+		t.Fatalf("unborn repo diff missing files:\n%s", diffText)
+	}
+
+	// 3. Flag-like internBase config value must never be passed as a git flag
+	repo := filepath.Join(t.TempDir(), "repo")
+	initUITestGitRepo(t, repo)
+	brOut, err := runGit(repo, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	br := strings.TrimSpace(brOut)
+	pwnPath := filepath.Join(t.TempDir(), "should-not-exist")
+	if _, err := runGit(repo, "config", "branch."+br+".internBase", "--output="+pwnPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "main.go"), []byte("package main\n\nfunc main() { println(1) }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffText, _, addC, _, changedFiles = WorktreeUnifiedDiff(repo, 64*1024)
+	if _, statErr := os.Stat(pwnPath); !os.IsNotExist(statErr) {
+		t.Fatalf("flag injection created output file %s", pwnPath)
+	}
+	if changedFiles != 1 || addC < 1 || !strings.Contains(diffText, "println(1)") {
+		t.Fatalf("expected normal diff fallback after ignoring unsafe internBase, got files=%d add=%d\n%s", changedFiles, addC, diffText)
+	}
+}
+
+func TestMemoryConcurrentWriteRace(t *testing.T) {
+	tmp := t.TempDir()
+	sm := newSpaceManager(filepath.Join(tmp, "state"), filepath.Join(tmp, "repos"))
+	spaceID := "ch-race"
+
+	var wg sync.WaitGroup
+	// Concurrent coordinator WriteMemory (append + replace) and UI WriteMemoryChecked + ReadMemoryFull
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 15; j++ {
+				_, _, err := sm.WriteMemory(spaceID, "coordinator line\n", "append")
+				if err != nil {
+					t.Errorf("WriteMemory(%d,%d): %v", id, j, err)
+					return
+				}
+			}
+		}(i)
+	}
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 15; j++ {
+				_, hash, _, _, _, err := sm.ReadMemoryFull(spaceID)
+				if err != nil {
+					t.Errorf("ReadMemoryFull(%d,%d): %v", id, j, err)
+					return
+				}
+				_, _, _, _, werr := sm.WriteMemoryChecked(spaceID, "# UI snapshot\n", hash)
+				if werr != nil && !strings.Contains(werr.Error(), "modified since last read") {
+					t.Errorf("WriteMemoryChecked(%d,%d) unexpected error: %v", id, j, werr)
+					return
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestActiveProcsNonBlockingWhenProcLocked(t *testing.T) {
+	d, _, cleanup := newTestUIDaemon(t)
+	defer cleanup()
+
+	p := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", t.TempDir(), t.TempDir(), "", "", "", d.cfg, d.logger)
+	d.runtime.mu.Lock()
+	d.runtime.spaceProcs["ch-1"] = p
+	d.runtime.mu.Unlock()
+
+	// Hold p.mu to simulate a slow AcquireSession / CloseIdle RPC
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	done := make(chan []DaemonProcInfo, 1)
+	go func() {
+		done <- d.runtime.ActiveProcs()
+	}()
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("ActiveProcs blocked while an acpAgentProc mutex was held")
 	}
 }

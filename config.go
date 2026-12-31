@@ -201,18 +201,32 @@ func validateLoopbackAddr(addr string) error {
 	if host == "" {
 		return errors.New("host is required and must be loopback (127.0.0.1, ::1, or localhost)")
 	}
-	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
+	if !isStrictTCPPort(portStr, true) {
 		return fmt.Errorf("invalid port %q", portStr)
 	}
-	if strings.EqualFold(host, "localhost") {
+	if host == "127.0.0.1" || host == "::1" || strings.EqualFold(host, "localhost") {
 		return nil
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
-		return fmt.Errorf("host %q is not loopback; only 127.0.0.1, ::1, or localhost is allowed", host)
+	return fmt.Errorf("host %q is not loopback; only 127.0.0.1, ::1, or localhost is allowed", host)
+}
+
+func isStrictTCPPort(raw string, allowZero bool) bool {
+	if raw == "" {
+		return false
 	}
-	return nil
+	if raw == "0" {
+		return allowZero
+	}
+	if raw[0] == '0' {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < '0' || raw[i] > '9' {
+			return false
+		}
+	}
+	p, err := strconv.Atoi(raw)
+	return err == nil && p >= 1 && p <= 65535
 }
 
 func splitCSV(raw string) []string {

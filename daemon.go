@@ -165,6 +165,9 @@ func runDaemon(cfg Config, configPath string) error {
 	}
 
 	if err := d.runtime.Start(ctx); err != nil {
+		if uiLn != nil {
+			_ = uiLn.Close()
+		}
 		d.Close()
 		return err
 	}
@@ -222,8 +225,25 @@ func (d *Daemon) recordGuardrailBlock(spaceID string, threadRootID int64, reason
 	if d == nil || d.store == nil || spaceID == "" {
 		return
 	}
-	_ = d.store.RecordGuardrailBlock(spaceID, threadRootID, reason)
+	_ = d.store.RecordGuardrailBlock(spaceID, threadRootID, d.redactSecrets(reason))
 	d.notifyUI("guardrail")
+}
+
+func (d *Daemon) redactSecrets(s string) string {
+	if d == nil || s == "" {
+		return s
+	}
+	if tok := strings.TrimSpace(d.cfg.Token); len(tok) >= 8 {
+		s = strings.ReplaceAll(s, tok, "[REDACTED]")
+	}
+	d.tokensMu.RLock()
+	for tok := range d.tokens {
+		if len(tok) >= 8 {
+			s = strings.ReplaceAll(s, tok, "[REDACTED]")
+		}
+	}
+	d.tokensMu.RUnlock()
+	return s
 }
 
 func (d *Daemon) issueMCPToken(role MCPRole, spaceID, workerID string) string {

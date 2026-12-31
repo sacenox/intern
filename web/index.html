@@ -1383,7 +1383,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function effectiveTheme() {
@@ -1556,11 +1557,12 @@
 
   async function loadActiveDetail() {
     if (STATE.viewMode === "worker" && STATE.workerId) {
+      const wid = STATE.workerId;
       try {
-        const det = await apiFetch("/api/workers/" + encodeURIComponent(STATE.workerId));
-        STATE.workerDetails[STATE.workerId] = det;
+        const det = await apiFetch("/api/workers/" + encodeURIComponent(wid));
+        STATE.workerDetails[wid] = det;
       } catch (e) {
-        if (e.status === 404) {
+        if (e.status === 404 && STATE.viewMode === "worker" && STATE.workerId === wid) {
           STATE.viewMode = "space";
           STATE.workerId = "";
         }
@@ -1575,9 +1577,11 @@
         const mem = await apiFetch("/api/spaces/" + encodeURIComponent(sid) + "/memory");
         STATE.memoryBySpace[sid] = mem;
         const draft = STATE.memoryDrafts[sid];
+        const ta = document.getElementById("memory-textarea");
+        const taFocused = ta && ta.dataset.spaceId === sid && document.activeElement === ta;
         if (!draft) {
           STATE.memoryDrafts[sid] = { text: mem.content || "", baseHash: mem.sha256 || "", dirty: false, conflictHash: "" };
-        } else if (!draft.dirty) {
+        } else if (!draft.dirty && !taFocused) {
           draft.text = mem.content || "";
           draft.baseHash = mem.sha256 || "";
           draft.conflictHash = "";
@@ -1588,7 +1592,7 @@
         const res = await apiFetch("/api/spaces/" + encodeURIComponent(sid) + "/files");
         const list = res.files || [];
         STATE.filesBySpace[sid] = list;
-        if (list.length > 0) {
+        if (list.length > 0 && STATE.spaceId === sid) {
           if (!list.some(f => f.name === STATE.fileKey)) {
             STATE.fileKey = list[0].name;
           }
@@ -2066,10 +2070,10 @@
           </div>
         </div>`;
     }
-    if (draft.dirty && mem && mem.sha256 && draft.baseHash && mem.sha256 !== draft.baseHash) {
+    if (mem && mem.sha256 && draft.baseHash && mem.sha256 !== draft.baseHash) {
       return `
         <div class="editor-notice">
-          <span>MEMORY.md was updated on disk while you have unsaved edits.</span>
+          <span>${draft.dirty ? "MEMORY.md was updated on disk while you have unsaved edits." : "MEMORY.md was updated on disk."}</span>
           <button class="btn" id="memory-reload-disk" type="button">Reload from disk</button>
         </div>`;
     }
@@ -2727,7 +2731,7 @@
       try {
         const res = await apiMutate("/api/spaces/" + encodeURIComponent(sp.spaceId) + "/stop-all", "POST");
         const count = (res.stopped || []).length;
-        toast(count > 0 ? ("Stopped " + count + " running worker" + (count === 1 ? "" : "s")) : "No running workers to stop");
+        toast(count > 0 ? ("Stopped " + count + " active worker" + (count === 1 ? "" : "s")) : "No active workers to stop");
         await refreshAll(false);
       } catch (err) {
         toast("Stop all failed: " + err.message);

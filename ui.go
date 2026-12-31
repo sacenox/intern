@@ -15,7 +15,6 @@ import (
 	"os"
 	"path"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -165,6 +164,11 @@ func startUIServer(d *Daemon, addr string) (*uiServer, net.Listener, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen web UI %s: %w", addr, err)
 	}
+	tcpAddr, ok := ln.Addr().(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil || !tcpAddr.IP.IsLoopback() {
+		_ = ln.Close()
+		return nil, nil, fmt.Errorf("listen web UI %s resolved to non-loopback address %s", addr, ln.Addr().String())
+	}
 	actualAddr := ln.Addr().String()
 	_, boundPort, _ := net.SplitHostPort(actualAddr)
 	u := &uiServer{
@@ -223,22 +227,45 @@ func (u *uiServer) Handler() http.Handler {
 	return u.withSecurity(mux)
 }
 
+func (u *uiServer) writeErr(w http.ResponseWriter, status int, err error) {
+	msg := ""
+	if err != nil {
+		msg = u.daemon.redactSecrets(err.Error())
+	}
+	writeJSON(w, status, map[string]any{"error": msg})
+}
+
 func (u *uiServer) withSecurity(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 
-		_, reqPort, ok := parseAllowedLoopbackHost(r.Host)
+		reqHost, reqPort, ok := parseAllowedLoopbackHost(r.Host)
 		if !ok {
-			writeErr(w, http.StatusForbidden, errors.New("forbidden: Host header must be loopback (127.0.0.1, localhost, or [::1])"))
+			u.writeErr(w, http.StatusForbidden, errors.New("forbidden: Host header must be loopback (127.0.0.1, localhost, or [::1])"))
 			return
+		}
+		if u.boundPort != "" {
+			effectiveReqPort := reqPort
+			if effectiveReqPort == "" {
+				effectiveReqPort = "80"
+			}
+			if effectiveReqPort != u.boundPort {
+				u.writeErr(w, http.StatusForbidden, errors.New("forbidden: Host port does not match bound UI port"))
+				return
+			}
 		}
 
 		switch r.Method {
 		case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
-			if !isAllowedSameOrigin(r, reqPort, u.boundPort) {
-				writeErr(w, http.StatusForbidden, errors.New("forbidden: same-origin Origin or Sec-Fetch-Site header required"))
+			if !isAllowedSameOrigin(r, reqHost, reqPort, u.boundPort) {
+				u.writeErr(w, http.StatusForbidden, errors.New("forbidden: same-origin Origin or Sec-Fetch-Site header required"))
+				return
+			}
+		default:
+			if strings.HasPrefix(r.URL.Path, "/api/") && !isAllowedAPIFetchSite(r) {
+				u.writeErr(w, http.StatusForbidden, errors.New("forbidden: cross-origin API request rejected"))
 				return
 			}
 		}
@@ -246,12 +273,13 @@ func (u *uiServer) withSecurity(next http.Handler) http.Handler {
 	})
 }
 
-// parseAllowedLoopbackHost accepts strictly 127.0.0.1[:port], localhost[:port], or [::1][:port].
+// parseAllowedLoopbackHost accepts strictly 127.0.0.1[:port], localhost[:port], or [::1][:port]
+// with no surrounding whitespace and a strict decimal TCP port (1..65535) if specified.
 func parseAllowedLoopbackHost(rawHost string) (host string, port string, ok bool) {
-	h := strings.TrimSpace(rawHost)
-	if h == "" {
+	if rawHost == "" || rawHost != strings.TrimSpace(rawHost) {
 		return "", "", false
 	}
+	h := rawHost
 	if strings.HasPrefix(h, "[") {
 		if strings.HasSuffix(h, "]") {
 			inner := h[1 : len(h)-1]
@@ -261,14 +289,14 @@ func parseAllowedLoopbackHost(rawHost string) (host string, port string, ok bool
 			return "", "", false
 		}
 		hp, p, err := net.SplitHostPort(h)
-		if err != nil || hp != "::1" || !isValidTCPPort(p) {
+		if err != nil || hp != "::1" || !isStrictTCPPort(p, false) {
 			return "", "", false
 		}
 		return "::1", p, true
 	}
 	if strings.Contains(h, ":") {
 		hp, p, err := net.SplitHostPort(h)
-		if err != nil || !isValidTCPPort(p) {
+		if err != nil || !isStrictTCPPort(p, false) {
 			return "", "", false
 		}
 		if hp == "127.0.0.1" || strings.EqualFold(hp, "localhost") {
@@ -282,34 +310,56 @@ func parseAllowedLoopbackHost(rawHost string) (host string, port string, ok bool
 	return "", "", false
 }
 
-func isValidTCPPort(raw string) bool {
-	p, err := strconv.Atoi(raw)
-	return err == nil && p >= 1 && p <= 65535
-}
-
-func isAllowedSameOrigin(r *http.Request, reqPort, boundPort string) bool {
-	secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
-	if secFetchSite != "" && secFetchSite != "same-origin" {
+func isAllowedAPIFetchSite(r *http.Request) bool {
+	vals := r.Header.Values("Sec-Fetch-Site")
+	if len(vals) == 0 {
+		return true
+	}
+	if len(vals) > 1 {
 		return false
 	}
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin != "" {
+	v := strings.ToLower(strings.TrimSpace(vals[0]))
+	return v == "" || v == "same-origin" || v == "none"
+}
+
+func isAllowedSameOrigin(r *http.Request, reqHost, reqPort, boundPort string) bool {
+	sfsVals := r.Header.Values("Sec-Fetch-Site")
+	if len(sfsVals) > 1 {
+		return false
+	}
+	secFetchSite := ""
+	if len(sfsVals) == 1 {
+		secFetchSite = strings.ToLower(strings.TrimSpace(sfsVals[0]))
+		if secFetchSite != "" && secFetchSite != "same-origin" {
+			return false
+		}
+	}
+
+	origVals := r.Header.Values("Origin")
+	if len(origVals) > 1 {
+		return false
+	}
+	if len(origVals) == 1 && strings.TrimSpace(origVals[0]) != "" {
+		origin := strings.TrimSpace(origVals[0])
 		u, err := url.Parse(origin)
-		if err != nil || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		if err != nil || u.Opaque != "" || u.Scheme != "http" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
 			return false
 		}
-		_, oPort, ok := parseAllowedLoopbackHost(u.Host)
-		if !ok {
+		oHost, oPort, ok := parseAllowedLoopbackHost(u.Host)
+		if !ok || oHost != reqHost {
 			return false
 		}
-		expectedPort := reqPort
+		expectedPort := boundPort
 		if expectedPort == "" {
-			expectedPort = boundPort
+			expectedPort = reqPort
+			if expectedPort == "" {
+				expectedPort = "80"
+			}
 		}
 		if oPort == "" {
 			oPort = "80"
 		}
-		if expectedPort != "" && oPort != expectedPort {
+		if oPort != expectedPort {
 			return false
 		}
 		return true
@@ -322,11 +372,12 @@ func isAllowedSameOrigin(r *http.Request, reqPort, boundPort string) bool {
 func (u *uiServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	data, err := fs.ReadFile(uiAssetsFS, "web/index.html")
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -472,23 +523,23 @@ func (u *uiServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 		Repos:                repos,
 		DBSizeBytes:          dbSize,
 		UIURL:                u.URL(),
-		LastError:            lastErr,
+		LastError:            d.redactSecrets(lastErr),
 		Procs:                procs,
 	}
 
 	spacesRecs, err := d.store.ListSpaces()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	workerRecs, err := d.store.ListAllWorkers(true)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	waitsMap, err := d.store.ListAllWaits()
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 
@@ -523,8 +574,8 @@ func (u *uiServer) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 			UpdatedAt:          wk.UpdatedAt,
 			ArchivedAt:         wk.ArchivedAt,
 			PendingQuestion:    wk.PendingQuestion,
-			LastSummary:        wk.LastSummary,
-			LastError:          wk.LastError,
+			LastSummary:        d.redactSecrets(wk.LastSummary),
+			LastError:          d.redactSecrets(wk.LastError),
 			AddCount:           addC,
 			DelCount:           delC,
 			ChangedFilesCount:  filesC,
@@ -584,7 +635,7 @@ func formatWaitThreadLabel(sp SpaceRecord, workerIDs []string, byID map[string]W
 func (u *uiServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		writeErr(w, http.StatusInternalServerError, errors.New("streaming unsupported"))
+		u.writeErr(w, http.StatusInternalServerError, errors.New("streaming unsupported"))
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -593,7 +644,9 @@ func (u *uiServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	_, _ = io.WriteString(w, ": connected\n\n")
+	if _, err := io.WriteString(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	hub := u.daemon.uiHub
@@ -615,10 +668,14 @@ func (u *uiServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 			return
 		case ev := <-subCh:
 			raw, _ := json.Marshal(ev)
-			_, _ = fmt.Fprintf(w, "event: update\ndata: %s\n\n", raw)
+			if _, err := fmt.Fprintf(w, "event: update\ndata: %s\n\n", raw); err != nil {
+				return
+			}
 			flusher.Flush()
 		case <-keepalive.C:
-			_, _ = io.WriteString(w, ": keepalive\n\n")
+			if _, err := io.WriteString(w, ": keepalive\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -629,12 +686,12 @@ func (u *uiServer) handleEvents(w http.ResponseWriter, r *http.Request) {
 func (u *uiServer) handleSpaceMemoryGet(w http.ResponseWriter, r *http.Request) {
 	spaceID := strings.TrimSpace(r.PathValue("spaceId"))
 	if _, err := u.daemon.store.GetSpace(spaceID); err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
 		return
 	}
 	content, hash, sizeBytes, updatedAt, warn, err := u.daemon.spaces.ReadMemoryFull(spaceID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	resp := map[string]any{
@@ -655,7 +712,7 @@ func (u *uiServer) handleSpaceMemoryGet(w http.ResponseWriter, r *http.Request) 
 func (u *uiServer) handleSpaceMemoryPut(w http.ResponseWriter, r *http.Request) {
 	spaceID := strings.TrimSpace(r.PathValue("spaceId"))
 	if _, err := u.daemon.store.GetSpace(spaceID); err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, MemoryHardCapBytes+64*1024)
@@ -664,7 +721,7 @@ func (u *uiServer) handleSpaceMemoryPut(w http.ResponseWriter, r *http.Request) 
 		ExpectedHash string `json:"expected_hash,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid json: %w", err))
+		u.writeErr(w, http.StatusBadRequest, fmt.Errorf("invalid json: %w", err))
 		return
 	}
 	newHash, totalBytes, updatedAt, warn, err := u.daemon.spaces.WriteMemoryChecked(spaceID, req.Content, req.ExpectedHash)
@@ -677,7 +734,7 @@ func (u *uiServer) handleSpaceMemoryPut(w http.ResponseWriter, r *http.Request) 
 			})
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	u.daemon.notifyUI("memory")
@@ -698,12 +755,12 @@ func (u *uiServer) handleSpaceMemoryPut(w http.ResponseWriter, r *http.Request) 
 func (u *uiServer) handleSpaceFilesList(w http.ResponseWriter, r *http.Request) {
 	spaceID := strings.TrimSpace(r.PathValue("spaceId"))
 	if _, err := u.daemon.store.GetSpace(spaceID); err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
 		return
 	}
 	files, err := u.daemon.spaces.ListSpaceFilesMeta(spaceID)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	if files == nil {
@@ -718,22 +775,22 @@ func (u *uiServer) handleSpaceFilesList(w http.ResponseWriter, r *http.Request) 
 func (u *uiServer) handleSpaceFileGet(w http.ResponseWriter, r *http.Request) {
 	spaceID := strings.TrimSpace(r.PathValue("spaceId"))
 	if _, err := u.daemon.store.GetSpace(spaceID); err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
 		return
 	}
 	name := strings.TrimSpace(r.URL.Query().Get("name"))
 	if name == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("name query parameter is required"))
+		u.writeErr(w, http.StatusBadRequest, errors.New("name query parameter is required"))
 		return
 	}
 	if name == "AGENTS.md" {
 		content, sizeBytes, updatedAt, err := u.daemon.spaces.ReadAgentsMD(spaceID)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
-				writeErr(w, http.StatusNotFound, errors.New("AGENTS.md not found"))
+				u.writeErr(w, http.StatusNotFound, errors.New("AGENTS.md not found"))
 				return
 			}
-			writeErr(w, http.StatusBadRequest, err)
+			u.writeErr(w, http.StatusBadRequest, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -749,10 +806,10 @@ func (u *uiServer) handleSpaceFileGet(w http.ResponseWriter, r *http.Request) {
 	full, normRel, err := u.daemon.spaces.ResolveSpaceFile(spaceID, name, false)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			writeErr(w, http.StatusNotFound, err)
+			u.writeErr(w, http.StatusNotFound, err)
 			return
 		}
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	var updatedAt int64
@@ -761,7 +818,7 @@ func (u *uiServer) handleSpaceFileGet(w http.ResponseWriter, r *http.Request) {
 	}
 	content, totalBytes, truncated, err := u.daemon.spaces.ReadSpaceFile(spaceID, normRel, 0, SpaceFileHardMax)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -787,23 +844,25 @@ func (u *uiServer) handleSpaceActivity(w http.ResponseWriter, r *http.Request) {
 	spaceID := strings.TrimSpace(r.PathValue("spaceId"))
 	sp, err := u.daemon.store.GetSpace(spaceID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
 		return
 	}
 	inboxItems, err := u.daemon.store.ListSpaceInbox(spaceID, 100)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	guardrailItems, err := u.daemon.store.ListGuardrailBlocks(spaceID, 100)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 
 	items := make([]uiActivityItem, 0, len(inboxItems)+len(guardrailItems))
 	for _, it := range inboxItems {
-		items = append(items, formatInboxActivity(sp, it))
+		act := formatInboxActivity(sp, it)
+		act.Detail = u.daemon.redactSecrets(act.Detail)
+		items = append(items, act)
 	}
 	for _, g := range guardrailItems {
 		thread := "—"
@@ -816,7 +875,7 @@ func (u *uiServer) handleSpaceActivity(w http.ResponseWriter, r *http.Request) {
 			ID:        fmt.Sprintf("guardrail-%d", g.ID),
 			CreatedAt: g.CreatedAt,
 			Kind:      "guardrail",
-			Detail:    CompactSummary(g.Reason, 220),
+			Detail:    u.daemon.redactSecrets(CompactSummary(g.Reason, 220)),
 			Thread:    thread,
 			Status:    "blocked",
 		})
@@ -923,17 +982,17 @@ func formatInboxActivity(sp SpaceRecord, it InboxItem) uiActivityItem {
 func (u *uiServer) handleSpaceStopAll(w http.ResponseWriter, r *http.Request) {
 	spaceID := strings.TrimSpace(r.PathValue("spaceId"))
 	if _, err := u.daemon.store.GetSpace(spaceID); err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("space %q not found", spaceID))
 		return
 	}
 	workers, err := u.daemon.store.ListWorkers(spaceID, false)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	stopped := []string{}
 	for _, wk := range workers {
-		if wk.State != WorkerStateRunning {
+		if wk.State != WorkerStateRunning && wk.State != WorkerStateWaitingAnswer {
 			continue
 		}
 		if _, err := u.daemon.runtime.StopWorker(spaceID, wk.ID); err == nil {
@@ -952,16 +1011,19 @@ func (u *uiServer) handleWorkerDetail(w http.ResponseWriter, r *http.Request) {
 	workerID := strings.TrimSpace(r.PathValue("workerId"))
 	wk, err := u.daemon.store.GetWorker(workerID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
 		return
 	}
 	msgs, totalMsgs, msgsTrunc, err := u.daemon.store.ReadWorkerTranscript(workerID, 200, 256*1024)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err)
+		u.writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
 	if msgs == nil {
 		msgs = []WorkerMessage{}
+	}
+	for i := range msgs {
+		msgs[i].Body = u.daemon.redactSecrets(msgs[i].Body)
 	}
 	var diffText string
 	var diffTrunc bool
@@ -989,8 +1051,8 @@ func (u *uiServer) handleWorkerDetail(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:          wk.UpdatedAt,
 		ArchivedAt:         wk.ArchivedAt,
 		PendingQuestion:    wk.PendingQuestion,
-		LastSummary:        wk.LastSummary,
-		LastError:          wk.LastError,
+		LastSummary:        u.daemon.redactSecrets(wk.LastSummary),
+		LastError:          u.daemon.redactSecrets(wk.LastError),
 		AddCount:           addC,
 		DelCount:           delC,
 		ChangedFilesCount:  filesC,
@@ -1012,12 +1074,12 @@ func (u *uiServer) handleWorkerStop(w http.ResponseWriter, r *http.Request) {
 	workerID := strings.TrimSpace(r.PathValue("workerId"))
 	wk, err := u.daemon.store.GetWorker(workerID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
 		return
 	}
 	updated, err := u.daemon.runtime.StopWorker(wk.SpaceID, wk.ID)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"worker": updated})
@@ -1027,12 +1089,12 @@ func (u *uiServer) handleWorkerArchive(w http.ResponseWriter, r *http.Request) {
 	workerID := strings.TrimSpace(r.PathValue("workerId"))
 	wk, err := u.daemon.store.GetWorker(workerID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
 		return
 	}
 	updated, err := u.daemon.runtime.ArchiveWorker(wk.SpaceID, nil, wk.ID)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"worker": updated})
@@ -1042,7 +1104,7 @@ func (u *uiServer) handleWorkerAnswer(w http.ResponseWriter, r *http.Request) {
 	workerID := strings.TrimSpace(r.PathValue("workerId"))
 	wk, err := u.daemon.store.GetWorker(workerID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
 		return
 	}
 	var req struct {
@@ -1050,12 +1112,12 @@ func (u *uiServer) handleWorkerAnswer(w http.ResponseWriter, r *http.Request) {
 		QuestionID string `json:"question_id,omitempty"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, errors.New("invalid json"))
+		u.writeErr(w, http.StatusBadRequest, errors.New("invalid json"))
 		return
 	}
 	updated, err := u.daemon.runtime.AnswerWorker(wk.SpaceID, nil, wk.ID, req.QuestionID, req.Answer)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"worker": updated})
@@ -1065,19 +1127,19 @@ func (u *uiServer) handleWorkerSend(w http.ResponseWriter, r *http.Request) {
 	workerID := strings.TrimSpace(r.PathValue("workerId"))
 	wk, err := u.daemon.store.GetWorker(workerID)
 	if err != nil {
-		writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
+		u.writeErr(w, http.StatusNotFound, fmt.Errorf("worker %q not found", workerID))
 		return
 	}
 	var req struct {
 		Message string `json:"message"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, errors.New("invalid json"))
+		u.writeErr(w, http.StatusBadRequest, errors.New("invalid json"))
 		return
 	}
 	updated, err := u.daemon.runtime.SendWorker(wk.SpaceID, nil, wk.ID, req.Message, nil)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		u.writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"worker": updated})

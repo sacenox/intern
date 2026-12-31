@@ -1441,18 +1441,21 @@ func (rt *Runtime) ActiveProcs() []DaemonProcInfo {
 		return []DaemonProcInfo{}
 	}
 	rt.mu.Lock()
-	var snaps []acpProcSnapshot
+	procs := make([]*acpAgentProc, 0, len(rt.spaceProcs)+len(rt.workerProcs))
 	for _, p := range rt.spaceProcs {
-		if snap, ok := p.ProcSnapshot(); ok {
-			snaps = append(snaps, snap)
-		}
+		procs = append(procs, p)
 	}
 	for _, p := range rt.workerProcs {
+		procs = append(procs, p)
+	}
+	rt.mu.Unlock()
+
+	var snaps []acpProcSnapshot
+	for _, p := range procs {
 		if snap, ok := p.ProcSnapshot(); ok {
 			snaps = append(snaps, snap)
 		}
 	}
-	rt.mu.Unlock()
 
 	now := time.Now()
 	ttl := time.Duration(rt.daemon.cfg.SessionIdleTTLSec) * time.Second
