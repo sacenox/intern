@@ -44,11 +44,14 @@ func (s *stubIrvc) Thread(messageID int64) (IrvcMessage, []IrvcMessage, error) {
 	return IrvcMessage{}, nil, fmt.Errorf("thread %d not found", messageID)
 }
 
-func TestChannelStorePersistenceAndPruning(t *testing.T) {
+func TestStoreCursorPersistenceAndPruning(t *testing.T) {
 	dir := t.TempDir()
-	store, err := openChannelStore(dir)
+	store, err := openStore(dir)
 	if err != nil {
-		t.Fatalf("openChannelStore: %v", err)
+		t.Fatalf("openStore: %v", err)
+	}
+	if _, err := store.UpsertSpace(73, "group-game-dev", false, "shared"); err != nil {
+		t.Fatalf("UpsertSpace: %v", err)
 	}
 	if err := store.MarkSeen(73, 100, 1000); err != nil {
 		t.Fatalf("MarkSeen: %v", err)
@@ -56,7 +59,7 @@ func TestChannelStorePersistenceAndPruning(t *testing.T) {
 	if err := store.NoteThreadActivity(73, 50, 99); err != nil {
 		t.Fatalf("NoteThreadActivity old: %v", err)
 	}
-	if cur := store.Get(73); len(cur.ActiveThreads) != 0 {
+	if cur := store.GetCursor(73); len(cur.ActiveThreads) != 0 {
 		t.Fatalf("expected old thread activity ignored, got %+v", cur.ActiveThreads)
 	}
 	if err := store.NoteThreadActivity(73, 50, 105); err != nil {
@@ -65,12 +68,15 @@ func TestChannelStorePersistenceAndPruning(t *testing.T) {
 	if err := store.NoteThreadActivity(73, 60, 120); err != nil {
 		t.Fatalf("NoteThreadActivity 120: %v", err)
 	}
+	_ = store.Close()
 
-	reloaded, err := openChannelStore(dir)
+	reloaded, err := openStore(dir)
 	if err != nil {
-		t.Fatalf("reload openChannelStore: %v", err)
+		t.Fatalf("reload openStore: %v", err)
 	}
-	cur := reloaded.Get(73)
+	defer reloaded.Close()
+
+	cur := reloaded.GetCursor(73)
 	if cur.LastSeenID != 100 || cur.LastSeenAt != 1000 {
 		t.Fatalf("unexpected reloaded cursor: %+v", cur)
 	}
@@ -81,7 +87,7 @@ func TestChannelStorePersistenceAndPruning(t *testing.T) {
 	if err := reloaded.MarkSeen(73, 110, 1100); err != nil {
 		t.Fatalf("MarkSeen 110: %v", err)
 	}
-	cur = reloaded.Get(73)
+	cur = reloaded.GetCursor(73)
 	if cur.LastSeenID != 110 {
 		t.Fatalf("expected LastSeenID 110, got %d", cur.LastSeenID)
 	}
@@ -94,7 +100,7 @@ func TestChannelStorePersistenceAndPruning(t *testing.T) {
 	if err := reloaded.MarkSeen(73, 90, 900); err != nil {
 		t.Fatalf("MarkSeen monotonic check: %v", err)
 	}
-	if got := reloaded.Get(73).LastSeenID; got != 110 {
+	if got := reloaded.GetCursor(73).LastSeenID; got != 110 {
 		t.Fatalf("cursor moved backwards to %d", got)
 	}
 }
@@ -125,9 +131,13 @@ func TestFetchMessagesPaginatedAndCatchup(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	store, err := openChannelStore(dir)
+	store, err := openStore(dir)
 	if err != nil {
-		t.Fatalf("openChannelStore: %v", err)
+		t.Fatalf("openStore: %v", err)
+	}
+	defer store.Close()
+	if _, err := store.UpsertSpace(73, "group-game-dev", false, "shared"); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.MarkSeen(73, 2, 110); err != nil {
 		t.Fatalf("MarkSeen: %v", err)
@@ -152,8 +162,8 @@ func TestFetchMessagesPaginatedAndCatchup(t *testing.T) {
 	if peekRes.TotalMessages != 8 || peekRes.LatestID != 10 {
 		t.Fatalf("expected total=8 latest=10, got total=%d latest=%d", peekRes.TotalMessages, peekRes.LatestID)
 	}
-	if store.Get(73).LastSeenID != 2 {
-		t.Fatalf("peek should not advance cursor, got %d", store.Get(73).LastSeenID)
+	if store.GetCursor(73).LastSeenID != 2 {
+		t.Fatalf("peek should not advance cursor, got %d", store.GetCursor(73).LastSeenID)
 	}
 
 	block := formatContextBlock(peekRes)
@@ -176,11 +186,11 @@ func TestFetchMessagesPaginatedAndCatchup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("catchUpChannelWith: %v", err)
 	}
-	if res.LatestID != 10 || store.Get(73).LastSeenID != 10 {
-		t.Fatalf("expected cursor advanced to 10, got %d", store.Get(73).LastSeenID)
+	if res.LatestID != 10 || store.GetCursor(73).LastSeenID != 10 {
+		t.Fatalf("expected cursor advanced to 10, got %d", store.GetCursor(73).LastSeenID)
 	}
-	if len(store.Get(73).ActiveThreads) != 0 {
-		t.Fatalf("expected active threads cleared, got %+v", store.Get(73).ActiveThreads)
+	if len(store.GetCursor(73).ActiveThreads) != 0 {
+		t.Fatalf("expected active threads cleared, got %+v", store.GetCursor(73).ActiveThreads)
 	}
 
 	emptyRes, err := catchUpChannelWith(src, store, Config{}, "group-game-dev", catchupOpts{
@@ -207,9 +217,13 @@ func TestCatchupTruncation(t *testing.T) {
 	}
 	src := &stubIrvc{pageSize: 3, messages: map[int64][]IrvcMessage{1: msgs}}
 	dir := t.TempDir()
-	store, err := openChannelStore(dir)
+	store, err := openStore(dir)
 	if err != nil {
-		t.Fatalf("openChannelStore: %v", err)
+		t.Fatalf("openStore: %v", err)
+	}
+	defer store.Close()
+	if _, err := store.UpsertSpace(1, "general", false, "shared"); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.MarkSeen(1, 1, 101); err != nil {
 		t.Fatalf("MarkSeen: %v", err)
@@ -300,9 +314,13 @@ func TestFreshSessionRecentWindowIncludesThreads(t *testing.T) {
 		},
 	}
 	dir := t.TempDir()
-	store, err := openChannelStore(dir)
+	store, err := openStore(dir)
 	if err != nil {
-		t.Fatalf("openChannelStore: %v", err)
+		t.Fatalf("openStore: %v", err)
+	}
+	defer store.Close()
+	if _, err := store.UpsertSpace(54, "irvc-dev", false, "shared"); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.MarkSeen(54, 101, 101); err != nil {
 		t.Fatalf("MarkSeen: %v", err)
@@ -327,7 +345,7 @@ func TestFreshSessionRecentWindowIncludesThreads(t *testing.T) {
 			t.Fatalf("fresh window missing %q:\n%s", want, block)
 		}
 	}
-	if store.Get(54).LastSeenID != 102 {
-		t.Fatalf("expected cursor advanced to 102, got %d", store.Get(54).LastSeenID)
+	if store.GetCursor(54).LastSeenID != 102 {
+		t.Fatalf("expected cursor advanced to 102, got %d", store.GetCursor(54).LastSeenID)
 	}
 }

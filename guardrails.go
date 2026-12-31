@@ -23,7 +23,7 @@ type replyTarget struct {
 	StartedWork  bool
 }
 
-func resolveReplyTarget(ev QueueEvent, workThreadStarted bool, mode string, latestMsgID int64, isUpload bool) (replyTarget, error) {
+func resolveReplyTarget(ev QueueEvent, workThreadStarted bool, mode string, latestMsgID int64) (replyTarget, error) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode != "" && mode != "direct" && mode != "thread" {
 		return replyTarget{}, fmt.Errorf("invalid mode %q: use \"direct\" or \"thread\"", mode)
@@ -66,7 +66,7 @@ func resolveReplyTarget(ev QueueEvent, workThreadStarted bool, mode string, late
 	}, nil
 }
 
-func localPrivatePaths(reposDir string) []string {
+func localPrivatePaths(extraPaths ...string) []string {
 	seen := map[string]struct{}{}
 	var out []string
 	add := func(p string) {
@@ -84,7 +84,9 @@ func localPrivatePaths(reposDir string) []string {
 		seen[cleaned] = struct{}{}
 		out = append(out, cleaned)
 	}
-	add(reposDir)
+	for _, p := range extraPaths {
+		add(p)
+	}
 	if home, err := os.UserHomeDir(); err == nil {
 		add(home)
 	}

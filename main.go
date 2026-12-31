@@ -15,16 +15,16 @@ Usage:
   intern [global flags] <command> [args]
 
 Commands:
-  daemon [--acp-cmd CMD] [--model MODEL] [--mode MODE]  connect to irvc, drive agy acp, and serve MCP over Unix socket
-  mcp                                                   run the stdio MCP server
-  status                                                print daemon status as JSON
+  daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]  connect to irvc, drive Space coordinators & workers, and serve MCP over Unix socket
+  mcp [--role coordinator|worker] [--space ID] [--worker ID]                    run the role-scoped stdio MCP server
+  status                                                                        print daemon status as JSON
 
 Global flags:
   --config PATH       config file path (default: $XDG_CONFIG_HOME/intern/config.json)
   --irvc-url URL      irvc server URL (env: INTERN_IRVC_URL)
   --repos-dir PATH    root folder holding repositories (env: INTERN_REPOS_DIR)
   --socket PATH       daemon Unix socket path (env: INTERN_SOCKET)
-  --state-dir PATH    state directory for queue, cursors, and sessions (env: INTERN_STATE_DIR)
+  --state-dir PATH    state directory for intern.db, spaces, worktrees, and scratch (env: INTERN_STATE_DIR)
 
 Environment:
   INTERN_IRVC_TOKEN   bot bearer token from "irvc bot create" (required for daemon)
@@ -78,6 +78,7 @@ func runCLI(args []string) error {
 		dfs := flag.NewFlagSet("intern daemon", flag.ContinueOnError)
 		acpCmd := dfs.String("acp-cmd", "", "")
 		model := dfs.String("model", "", "")
+		thoughtLevel := dfs.String("thought-level", "", "")
 		mode := dfs.String("mode", "", "")
 		if err := dfs.Parse(rest[1:]); err != nil {
 			return err
@@ -86,6 +87,7 @@ func runCLI(args []string) error {
 			overrides.ACPCommand = strings.Fields(v)
 		}
 		overrides.ACPModel = strings.TrimSpace(*model)
+		overrides.ACPThoughtLevel = strings.TrimSpace(*thoughtLevel)
 		overrides.ACPMode = strings.TrimSpace(*mode)
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {
@@ -93,18 +95,33 @@ func runCLI(args []string) error {
 		}
 		return runDaemon(cfg, configPath)
 	case "mcp":
+		mfs := flag.NewFlagSet("intern mcp", flag.ContinueOnError)
+		roleFlag := mfs.String("role", string(MCPRoleCoordinator), "")
+		spaceFlag := mfs.String("space", "", "")
+		workerFlag := mfs.String("worker", "", "")
+		if err := mfs.Parse(rest[1:]); err != nil {
+			return err
+		}
+		role := MCPRole(strings.ToLower(strings.TrimSpace(*roleFlag)))
+		if role != MCPRoleCoordinator && role != MCPRoleWorker {
+			return fmt.Errorf("invalid --role %q: use \"coordinator\" or \"worker\"", *roleFlag)
+		}
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {
 			return err
 		}
-		client := newDaemonClient(cfg.SocketPath, "")
-		return runMCP(client, os.Stdin, os.Stdout)
+		client := newDaemonClient(cfg.SocketPath).withToken(strings.TrimSpace(os.Getenv("INTERN_MCP_TOKEN")))
+		return runMCP(client, MCPConfig{
+			Role:     role,
+			SpaceID:  strings.TrimSpace(*spaceFlag),
+			WorkerID: strings.TrimSpace(*workerFlag),
+		}, os.Stdin, os.Stdout)
 	case "status":
 		cfg, err := loadConfig(configPath, overrides)
 		if err != nil {
 			return err
 		}
-		client := newDaemonClient(cfg.SocketPath, "")
+		client := newDaemonClient(cfg.SocketPath)
 		st, err := client.Status()
 		if err != nil {
 			return err

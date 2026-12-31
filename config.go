@@ -11,20 +11,22 @@ import (
 )
 
 type Config struct {
-	IrvcURL             string            `json:"irvc_url"`
-	ReposDir            string            `json:"repos_dir"`
-	SocketPath          string            `json:"socket_path"`
-	StateDir            string            `json:"state_dir"`
-	AllowedChannels     []string          `json:"allowed_channels,omitempty"`
-	AllowedDMUsers      []string          `json:"allowed_dm_users,omitempty"`
-	ChannelScopes       map[string]string `json:"channel_scopes,omitempty"`
-	ContextInitialLimit int               `json:"context_initial_limit,omitempty"`
-	ContextMaxMessages  int               `json:"context_max_messages,omitempty"`
-	ACPCommand          []string          `json:"acp_command,omitempty"`
-	ACPModel            string            `json:"acp_model,omitempty"`
-	ACPMode             string            `json:"acp_mode,omitempty"`
-	SessionIdleTTLSec   int               `json:"session_idle_ttl_sec,omitempty"`
-	Token               string            `json:"-"`
+	IrvcURL              string            `json:"irvc_url"`
+	ReposDir             string            `json:"repos_dir"`
+	SocketPath           string            `json:"socket_path"`
+	StateDir             string            `json:"state_dir"`
+	AllowedChannels      []string          `json:"allowed_channels,omitempty"`
+	AllowedDMUsers       []string          `json:"allowed_dm_users,omitempty"`
+	ChannelScopes        map[string]string `json:"channel_scopes,omitempty"`
+	ContextInitialLimit  int               `json:"context_initial_limit,omitempty"`
+	ContextMaxMessages   int               `json:"context_max_messages,omitempty"`
+	ACPCommand           []string          `json:"acp_command,omitempty"`
+	ACPModel             string            `json:"acp_model,omitempty"`
+	ACPThoughtLevel      string            `json:"acp_thought_level,omitempty"`
+	ACPMode              string            `json:"acp_mode,omitempty"`
+	SessionIdleTTLSec    int               `json:"session_idle_ttl_sec,omitempty"`
+	MaxConcurrentWorkers int               `json:"max_concurrent_workers,omitempty"`
+	Token                string            `json:"-"`
 }
 
 func configDir() string {
@@ -107,12 +109,20 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODEL")); v != "" {
 		cfg.ACPModel = v
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_THOUGHT_LEVEL")); v != "" {
+		cfg.ACPThoughtLevel = v
+	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_ACP_MODE")); v != "" {
 		cfg.ACPMode = v
 	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_SESSION_IDLE_TTL_SEC")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.SessionIdleTTLSec = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_MAX_CONCURRENT_WORKERS")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxConcurrentWorkers = n
 		}
 	}
 	cfg.Token = strings.TrimSpace(os.Getenv("INTERN_IRVC_TOKEN"))
@@ -135,6 +145,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if overrides.ACPModel != "" {
 		cfg.ACPModel = overrides.ACPModel
 	}
+	if overrides.ACPThoughtLevel != "" {
+		cfg.ACPThoughtLevel = overrides.ACPThoughtLevel
+	}
 	if overrides.ACPMode != "" {
 		cfg.ACPMode = overrides.ACPMode
 	}
@@ -149,11 +162,17 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if len(cfg.ACPCommand) == 0 {
 		cfg.ACPCommand = []string{"agy", "acp"}
 	}
-	if strings.TrimSpace(cfg.ACPMode) == "" {
+	cfg.ACPMode = strings.TrimSpace(cfg.ACPMode)
+	if cfg.ACPMode == "" {
 		cfg.ACPMode = "auto"
 	}
+	cfg.ACPModel = strings.TrimSpace(cfg.ACPModel)
+	cfg.ACPThoughtLevel = strings.TrimSpace(cfg.ACPThoughtLevel)
 	if cfg.SessionIdleTTLSec <= 0 {
 		cfg.SessionIdleTTLSec = 3600
+	}
+	if cfg.MaxConcurrentWorkers <= 0 {
+		cfg.MaxConcurrentWorkers = 6
 	}
 	return cfg, nil
 }

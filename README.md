@@ -1,116 +1,114 @@
 # intern
 
-`irvc` bridge and ACP runner for coding agents.
+`irvc` bridge and **Space Coordinator + Delegated Worker** ACP runtime for coding agents.
 
-`intern daemon` connects to `irvc` over WebSocket, drives a single long-lived ACP subprocess (default `agy acp`) with per-thread sessions, attaches `intern mcp` to each session, and enforces chat behavior deterministically.
+`intern daemon` connects to `irvc` over WebSocket, isolates each allowed channel and DM into its own **Space** (`AGENTS.md`, `MEMORY.md`, `files/`), drives a dedicated ACP subprocess per Space Coordinator and per active Worker (default `agy acp`; other ACP agents such as `opencode acp` are supported via `acp_command`), and persists all state in a local SQLite database (`intern.db`).
 
 ## Architecture
 
-- **`intern daemon`** holds `INTERN_IRVC_TOKEN` (stripped from the ACP subprocess environment), connects to `irvc` over `/api/ws` (reconnecting with exponential backoff up to 30s and catching up unread DMs and direct mentions on connect), persists state under `state_dir` (`0700` dir, `0600` files), and serves a local HTTP JSON API over a Unix socket (`0600`).
-  - `events.jsonl` and `cursor`: durable, deduplicated event queue with out-of-order ack compaction.
-  - `channels.json`: per-channel `lastSeenId`, `lastSeenAt`, and active thread reply tracking.
-  - `sessions.json`: per-thread ACP session mappings (`<channelId>:<threadRootId>` for thread replies, `<channelId>:<messageId>` for new top-level DMs and mentions).
-  - Events for the same thread run sequentially while distinct threads run concurrently. Already-loaded sessions are reused directly; saved sessions not yet loaded in the ACP process use `session/resume` (falling back to `session/new`). Idle non-busy sessions are evicted every 5 minutes once past `session_idle_ttl_sec`.
-  - Permission requests from ACP are auto-approved for `intern` MCP tools and denied otherwise (no interactive approval handler).
-- **`intern mcp`** runs the stdio JSON-RPC MCP server attached automatically by `intern daemon` to each ACP session. It forwards `_meta["antigravity.google/root_conversation_id"]` (or `root_conversation_id`) as `X-Intern-Session-ID` over the daemon Unix socket so each tool call resolves to the active turn.
-- **`intern status`** queries the daemon Unix socket and prints connection state, bot identity, `repos_dir`, allowlists, queue counts (`totalEvents`, `unreadEvents`, `cursor`), active session count, and `lastError` as JSON.
+- **One Space per allowed channel or DM (`<state_dir>/spaces/<space_id>/`):**
+  - `AGENTS.md` (`0444`, read-only): auto-generated standing rules, channel/DM privacy scope, discovered git repositories in `repos_dir`, and concise dispatcher rules. Re-generated automatically when config or repos change (bumping `inputs_rev` and notifying an active Space session).
+  - `MEMORY.md` (`0600`): coordinator-owned mutable working memory that survives session resets and idle evictions (soft size warning at 24 KB, hard cap at 256 KB).
+  - `files/` (`0700`): coordinator-owned deliverables and reports with symlink-safe relative path access.
+  - Separate Spaces per channel and DM naturally isolate `scope=shared` channel memory/artifacts from `scope=private` DMs.
+- **Durable SQLite state (`<state_dir>/intern.db`) + Pure Decision Engine:**
+  - Pure-Go SQLite (`modernc.org/sqlite`, zero CGO) stores `spaces`, `workers`, `worker_messages`, `inbox` (`waiting -> handed -> heard | withdrawn`), `waits`, and `irvc_seen` (dedup across restarts).
+  - **Batched parallel fan-out:** `worker_start`, `worker_send`, and `worker_answer` atomically enroll the worker into the Space's single merged `automatic_wait`. When 1 of N parallel workers finishes cleanly, the wait shrinks silently and wakes the Space Coordinator **once** when all N finish.
+  - **Urgent early wakeups:** If any enrolled worker fails or asks a question via `worker_ask`, the Space Coordinator wakes immediately while keeping remaining siblings enrolled and tracking reported question IDs to avoid duplicate wakes.
+  - **Quiet autonomous turns:** Autonomous wake turns that only dispatch more workers or answer a worker (`worker_start` / `worker_send` / `worker_answer`) stay silent in `irvc`.
+- **Coordinator vs Worker Isolation:**
+  - **Per-agent ACP subprocesses:** Every Space Coordinator and every active Worker gets its own lazy-started ACP subprocess, idle-evicted via `session/close` + process shutdown and cancelled cleanly via `session/cancel` on stop or daemon shutdown.
+  - **Space Coordinator (`cwd = <space_dir>`):** Runs with role-scoped `intern mcp --role=coordinator --space=<id>`. On `agy acp`, default `acp_mode: "auto"` automatically runs the coordinator in `"default"` permission mode so shell commands and edits outside `<space_dir>` are structurally denied while `intern_*`, `worker_*`, `space_*`, and `<space_dir>` memory/file operations are approved.
+  - **Delegated Workers:**
+    - **Repo worker (`project` specified):** Runs in an isolated git worktree under `<state_dir>/worktrees/<worker_id>` on branch `intern/<worker_id>-<slug>` without touching primary checkouts in `repos_dir`.
+    - **Scratch worker (`project` omitted):** Runs in an isolated empty directory under `<state_dir>/scratch/<worker_id>`.
+    - Runs with role-scoped `intern mcp --role=worker --space=<id> --worker=<id>` exposing **only** read-only `space_context`, `space_file_read`, and `worker_ask` (no `intern_*` write tools, no nested `worker_start`).
+    - Enforces `max_concurrent_workers` per Space (default `6`).
 
 ## MCP tools
 
+### Coordinator (`intern mcp --role=coordinator`)
+
 | Tool | Arguments | Behavior |
 | --- | --- | --- |
-| `intern_reply` | `body`, `mode?`, `channel_id?` | Post Markdown to `irvc` and mark the channel read |
-| `intern_upload` | `path`, `caption?`, `mode?`, `channel_id?` | Upload an image or video and post it with an optional caption |
-| `intern_react` | `reaction`, `message_id?` | Toggle a Unicode emoji, `:custom:` name, or alias (`+1`/`thumbsup`, `-1`/`thumbsdown`, `heart`, `laugh`/`joy`) |
-| `intern_catchup` | `channel_id?`, `since?`, `limit?`, `peek?` | Read unread messages and active thread replies since the stored cursor |
-| `intern_history` | `channel_id?`, `limit?`, `before?`, `since?` | Read recent channel or DM messages (default limit 30, or `context_max_messages` with `since`; max 500) |
-| `intern_thread` | `message_id?` | Read a thread root message and all replies |
+| `intern_reply` | `body`, `turn?`, `mode?`, `thread_root_id?`, `reply_to?`, `channel_id?` | Post Markdown to this Space's `irvc` channel/DM and mark it read |
+| `intern_upload` | `path`, `turn?`, `caption?`, `mode?`, `thread_root_id?`, `reply_to?`, `channel_id?` | Upload a relative symlink-free file from Space `files/` with optional caption |
+| `intern_react` | `reaction`, `turn?`, `message_id?` | Toggle a Unicode emoji, `:custom:` name, or alias (`+1`, `-1`, `heart`, `laugh`) |
+| `intern_catchup` | `turn?`, `since?`, `limit?`, `peek?` | Read unread messages and active thread replies since the stored cursor |
+| `intern_history` | `turn?`, `limit?`, `before?`, `since?` | Read recent channel or DM messages |
+| `intern_thread` | `turn?`, `message_id?` | Read a thread root message and all replies |
 | `intern_channels` | none | List allowed channels and DMs with unread counts |
-| `intern_status` | none | Return daemon connection state, bot identity, repos dir, queue counts, and session count |
+| `intern_status` | none | Return daemon status, Spaces, active workers, pending inbox, and session counts |
+| `space_context` | `memory_offset?`, `memory_limit?` | Read Space metadata, discovered repos, paginated `MEMORY.md`, and `files/` listing |
+| `space_memory_write` | `content`, `mode?` | Replace or append to `MEMORY.md` (24 KB soft warning, 256 KB hard cap) |
+| `space_file_read` | `path`, `offset?`, `limit?` | Read UTF-8 text files inside `<space_dir>/files/` (symlink-safe) |
+| `space_file_write` | `path`, `content` | Write UTF-8 text/Markdown artifacts inside `<space_dir>/files/` |
+| `worker_start` | `title`, `prompt`, `project?`, `files?`, `turn?` | Spawn an isolated repo-worktree or scratch worker and enroll it in `automatic_wait` |
+| `worker_send` | `worker`, `message`, `files?`, `turn?` | Send follow-up instructions to a reusable worker and re-enroll it in `automatic_wait` |
+| `worker_read` | `worker`, `limit?`, `offset?` | Read byte-budgeted worker transcript (default 3 msgs, 4 KB/msg, 20 KB total) |
+| `worker_list` | `include_archived?` | List workers in this Space |
+| `worker_search` | `query?`, `file?` | Search open and archived workers by text or changed worktree files |
+| `worker_answer` | `worker`, `question_id`, `answer`, `turn?` | Answer a worker's `worker_ask` question and re-enroll it |
+| `worker_stop` | `worker`, `turn?` | Cancel an active worker's current turn |
+| `worker_archive` | `worker` | Archive an idle/stopped/failed worker and safely clean up its worktree/scratch dir |
 
-Optional `channel_id` and `message_id` parameters default to the active turn's channel, thread, or triggering message.
+### Worker (`intern mcp --role=worker`)
+
+| Tool | Arguments | Behavior |
+| --- | --- | --- |
+| `space_context` | `memory_offset?`, `memory_limit?` | Read-only Space brief, paginated `MEMORY.md`, and `files/` listing |
+| `space_file_read` | `path`, `offset?`, `limit?` | Read-only UTF-8 files inside `<space_dir>/files/` |
+| `worker_ask` | `question`, `choices?` | Record a question and wake the Space Coordinator urgently |
 
 ## Deterministic behavior
 
-- **Pickup and typing:** `intern daemon` immediately toggles `👍` on the triggering message when a turn starts and sends typing indicators every 4 seconds until the turn finishes.
-- **Prompt context:** Each turn sends an `EVENT` header and body, followed by a `CONTEXT ... END CONTEXT` block when additional context exists. Fresh sessions get a bounded window of up to 15 recent top-level messages and up to 5 most recently active threads (plus the triggering thread); resumed sessions get unread messages and active thread replies since `channels.json`'s `lastSeenId` (up to `context_max_messages`).
-- **Threading and quoting:** Replies and uploads inside an existing thread stay locked to that thread. Top-level channel mentions always thread under the requesting message. Top-level DMs reply inline by default, adding `reply_to` only when newer messages arrived in the DM after the triggering message; passing `mode: "thread"` opens a work thread on the requesting message and keeps subsequent calls in that turn in the thread. Replies and uploads also mark the channel read and advance `channels.json`.
-- **No silent drops:** If a turn finishes without calling `intern_reply`, `intern_upload`, or `intern_react`, `intern daemon` posts the streamed assistant text through the reply path. If guardrails block that fallback reply, the daemon prompts the session once to rewrite it and call `intern_reply`.
-- **Privacy and secret guardrails:** Outbound reply bodies and upload captions are checked before sending. The configured `INTERN_IRVC_TOKEN` and common secret token patterns (`irvc_`, `ghp_`, `github_pat_`, `AIza`, `sk-`) are blocked everywhere. In `scope=shared` channels (default for all non-DM channels; DMs default to `private`), `repos_dir`, the user's home directory, `/home/<user>` or `/users/<user>` paths, and the local hostname (when at least 5 characters and not `localhost`) are rejected with an error so the agent rewrites cleanly.
-- **Allowlists:** Both `allowed_channels` and `allowed_dm_users` are fail-closed (empty by default). Channel matching ignores leading `#`, is case-insensitive, and accepts channel names, numeric IDs, or `*` globs. `/me` actions do not trigger mentions.
+- **Pickup and typing:** `intern daemon` immediately toggles `👍` on each triggering IRVC message and sends typing indicators every 4 seconds during user-triggered turns.
+- **AGY-first wiring:** When driving `agy acp`, `intern` attaches `_meta.antigravity` (`eagerMcpServers: ["intern"]` and `systemPrompt.append`) on `session/new` and `session/resume`; for non-AGY ACP agents, fresh sessions receive an `INSTRUCTIONS` block.
+- **Threading and quoting:** Channel replies always thread under the requesting message (or stay inside an existing thread). Top-level DMs reply inline by default (`mode: "thread"` opens a work thread). Autonomous worker wakeups inherit the originating worker's IRVC thread automatically and also accept explicit `thread_root_id` / `reply_to`.
+- **Privacy and secret guardrails:** Outbound replies and upload captions block `INTERN_IRVC_TOKEN`, active per-agent MCP tokens, and common secret token patterns everywhere. In `scope=shared` channels, local machine paths (`repos_dir`, `state_dir`, `socket_path`, home directories, `/home/<user>`, `/users/<user>`) and local hostnames are rejected so the coordinator rewrites cleanly.
+- **Allowlists:** Both `allowed_channels` and `allowed_dm_users` are fail-closed (empty by default).
 
-## Install
+## Install & Usage
 
-Requires Go 1.27 or newer. Zero third-party dependencies.
+Requires Go 1.27 or newer (zero CGO).
 
 ```sh
 make build
+export INTERN_IRVC_TOKEN="irvc_..."
+./intern daemon
 ```
 
-## Setup
-
-1. Create a bot account on your `irvc` server:
-
-   ```sh
-   irvc bot create intern
-   ```
-
-2. Write `$XDG_CONFIG_HOME/intern/config.json` (defaults to `~/.config/intern/config.json`):
-
-   ```json
-   {
-     "irvc_url": "https://irvc.example.com",
-     "repos_dir": "/home/you/workbench",
-     "allowed_channels": ["*-dev"],
-     "allowed_dm_users": ["alice"]
-   }
-   ```
-
-3. Run the daemon with the token in the environment:
-
-   ```sh
-   export INTERN_IRVC_TOKEN="irvc_..."
-   ./intern daemon
-   ```
-
-## CLI usage
-
-```sh
-intern [global flags] <command> [args]
-```
+### CLI
 
 - Global flags (before `<command>`): `--config`, `--irvc-url`, `--repos-dir`, `--socket`, `--state-dir`
-- `intern daemon [--acp-cmd CMD] [--model MODEL] [--mode MODE]`
-- `intern mcp`
+- `intern daemon [--acp-cmd CMD] [--model MODEL] [--thought-level LEVEL] [--mode MODE]`
+- `intern mcp [--role coordinator|worker] [--space ID] [--worker ID]`
 - `intern status`
 
 ## Configuration
 
-Precedence is CLI flag, then `$INTERN_*` environment variable, then the config file (`--config`, `$INTERN_CONFIG`, or `$XDG_CONFIG_HOME/intern/config.json`).
-
-| Key | Env var | Flag | Meaning |
-| --- | --- | --- | --- |
-| none | `INTERN_CONFIG` | `--config` (global) | Config file path (default `$XDG_CONFIG_HOME/intern/config.json`) |
-| `irvc_url` | `INTERN_IRVC_URL` | `--irvc-url` (global) | Base URL of the `irvc` server (required for `daemon`) |
-| `repos_dir` | `INTERN_REPOS_DIR` | `--repos-dir` (global) | Root directory of repositories; used as ACP `cwd` and blocked in shared channels (default: current working directory) |
-| `socket_path` | `INTERN_SOCKET` | `--socket` (global) | Local Unix socket path (default `$XDG_RUNTIME_DIR/intern.sock`, fallback `<state_dir>/intern.sock`) |
-| `state_dir` | `INTERN_STATE_DIR` | `--state-dir` (global) | State directory for queue, cursors, and ACP sessions (default `$XDG_STATE_HOME/intern`) |
-| `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | none | Allowed channel names, IDs, or `*` globs (comma-separated in env); defaults to empty (fail-closed) |
-| `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | none | Allowed DM usernames or `*` globs (comma-separated in env); defaults to empty (fail-closed) |
-| `channel_scopes` | none | none | Map of channel ID or name to `private` or `shared` (defaults: `private` for DMs, `shared` for channels) |
-| `acp_command` | `INTERN_ACP_COMMAND` | `--acp-cmd` (`daemon`) | ACP server command (JSON string array in config, whitespace-separated in env/flag; default `["agy", "acp"]`) |
-| `acp_model` | `INTERN_ACP_MODEL` | `--model` (`daemon`) | Optional model ID passed to `session/set_model` |
-| `acp_mode` | `INTERN_ACP_MODE` | `--mode` (`daemon`) | ACP permission mode passed to `session/set_mode` (`none` skips it; default `auto`) |
-| `session_idle_ttl_sec` | `INTERN_SESSION_IDLE_TTL_SEC` | none | Seconds before idle ACP sessions are closed (default `3600`) |
-| `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | none | Max recent top-level messages returned by `intern_catchup` when a channel has no cursor (default `50`) |
-| `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | none | Max unread top-level messages paginated per catch-up and default `intern_history` limit with `since` (default `200`) |
-| none | `INTERN_IRVC_TOKEN` | none | Bot bearer token, read from environment only (required for `daemon`) |
+| Key | Env var | Default / Meaning |
+| --- | --- | --- |
+| `irvc_url` | `INTERN_IRVC_URL` | Base URL of the `irvc` server (required for `daemon`) |
+| `repos_dir` | `INTERN_REPOS_DIR` | Directory containing git repositories for repo workers |
+| `socket_path` | `INTERN_SOCKET` | Daemon Unix socket (`$XDG_RUNTIME_DIR/intern.sock` or `<state_dir>/intern.sock`) |
+| `state_dir` | `INTERN_STATE_DIR` | State directory for `intern.db`, `spaces/`, `worktrees/`, `scratch/` |
+| `allowed_channels` | `INTERN_ALLOWED_CHANNELS` | Fail-closed allowlist of channel names, IDs, or `*` globs |
+| `allowed_dm_users` | `INTERN_ALLOWED_DM_USERS` | Fail-closed allowlist of DM usernames or `*` globs |
+| `channel_scopes` | none | Map of channel ID/name to `private` or `shared` |
+| `acp_command` | `INTERN_ACP_COMMAND` | Default `["agy", "acp"]` |
+| `acp_model` | `INTERN_ACP_MODEL` | Optional model ID |
+| `acp_thought_level` | `INTERN_ACP_THOUGHT_LEVEL` | Optional reasoning effort (`low`, `medium`, `high`, `xhigh`) |
+| `acp_mode` | `INTERN_ACP_MODE` | Default `"auto"` (workers use `"auto"`; AGY coordinators downgrade `"auto"` -> `"default"` for structural shell/repo isolation) |
+| `session_idle_ttl_sec` | `INTERN_SESSION_IDLE_TTL_SEC` | Idle ACP eviction timeout in seconds (default `3600`) |
+| `max_concurrent_workers` | `INTERN_MAX_CONCURRENT_WORKERS` | Max active workers per Space (default `6`) |
+| `context_initial_limit` | `INTERN_CONTEXT_INITIAL_LIMIT` | Initial catch-up message limit (default `50`) |
+| `context_max_messages` | `INTERN_CONTEXT_MAX_MESSAGES` | Max unread messages paginated per catch-up (default `200`) |
 
 ## Development
 
 ```sh
 make check  # gofmt check, go vet, go test -race
 make build  # build ./intern
-make test   # go test ./...
-make fmt    # gofmt -w .
+make verify # end-to-end verification against local irvc + agy acp
 ```
