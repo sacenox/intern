@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -204,24 +205,23 @@ func openStore(stateDir string) (*Store, error) {
 		}
 		_ = f.Close()
 	}
-	db, err := sql.Open("sqlite", dbPath)
+	dsnParams := url.Values{}
+	dsnParams.Add("_pragma", "journal_mode(WAL)")
+	dsnParams.Add("_pragma", "synchronous(NORMAL)")
+	dsnParams.Add("_pragma", "foreign_keys(1)")
+	dsnParams.Add("_pragma", "busy_timeout(5000)")
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(dbPath),
+		RawQuery: dsnParams.Encode(),
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	for _, pragma := range []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA synchronous=NORMAL;",
-		"PRAGMA foreign_keys=ON;",
-		"PRAGMA busy_timeout=5000;",
-	} {
-		if _, err := db.Exec(pragma); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("sqlite %s: %w", pragma, err)
-		}
-	}
 	if _, err := db.Exec(schemaSQL); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("init sqlite schema: %w", err)
@@ -344,6 +344,17 @@ func (s *Store) SetSpaceSession(spaceID, sessionID string, lastUsedAt int64) err
 	return err
 }
 
+func (s *Store) ClearSpaceSessionIfMatch(spaceID, expectedSessionID string) error {
+	if expectedSessionID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		UPDATE spaces SET session_id = '', last_used_at = 0, updated_at = ?
+		WHERE space_id = ? AND session_id = ?
+	`, time.Now().Unix(), spaceID, expectedSessionID)
+	return err
+}
+
 func (s *Store) BumpSpaceInputsRev(spaceID string) (int64, error) {
 	now := time.Now().Unix()
 	var rev int64
@@ -373,8 +384,22 @@ func (s *Store) NoteThreadActivity(channelID, threadRootID, messageID int64) err
 	if channelID <= 0 || threadRootID <= 0 || messageID <= 0 {
 		return nil
 	}
-	rec, ok, err := s.GetSpaceByChannel(channelID)
-	if err != nil || !ok {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRow(`
+		SELECT space_id, channel_id, channel_name, is_dm, scope, session_id, inputs_rev,
+		       last_seen_id, last_seen_at, active_threads_json, last_used_at, created_at, updated_at
+		FROM spaces WHERE channel_id = ?
+	`, channelID)
+	rec, err := scanSpaceRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	if messageID <= rec.LastSeenID {
@@ -391,17 +416,33 @@ func (s *Store) NoteThreadActivity(channelID, threadRootID, messageID int64) err
 	if err != nil {
 		return err
 	}
-	_, err = s.db.Exec(`UPDATE spaces SET active_threads_json = ?, updated_at = ? WHERE space_id = ?`,
-		string(raw), time.Now().Unix(), rec.SpaceID)
-	return err
+	if _, err := tx.Exec(`UPDATE spaces SET active_threads_json = ?, updated_at = ? WHERE space_id = ?`,
+		string(raw), time.Now().Unix(), rec.SpaceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) MarkSeen(channelID, messageID, createdAt int64) error {
 	if channelID <= 0 || messageID <= 0 {
 		return nil
 	}
-	rec, ok, err := s.GetSpaceByChannel(channelID)
-	if err != nil || !ok {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRow(`
+		SELECT space_id, channel_id, channel_name, is_dm, scope, session_id, inputs_rev,
+		       last_seen_id, last_seen_at, active_threads_json, last_used_at, created_at, updated_at
+		FROM spaces WHERE channel_id = ?
+	`, channelID)
+	rec, err := scanSpaceRow(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	changed := false
@@ -428,11 +469,13 @@ func (s *Store) MarkSeen(channelID, messageID, createdAt int64) error {
 			activeJSON = string(raw)
 		}
 	}
-	_, err = s.db.Exec(`
+	if _, err := tx.Exec(`
 		UPDATE spaces SET last_seen_id = ?, last_seen_at = ?, active_threads_json = ?, updated_at = ?
 		WHERE space_id = ?
-	`, rec.LastSeenID, rec.LastSeenAt, activeJSON, time.Now().Unix(), rec.SpaceID)
-	return err
+	`, rec.LastSeenID, rec.LastSeenAt, activeJSON, time.Now().Unix(), rec.SpaceID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // EnqueueIRVCMessage deduplicates by IRVC message_id and appends an irvc_message item
@@ -685,12 +728,25 @@ func (s *Store) CountActiveWorkers(spaceID string) (int, error) {
 	return n, err
 }
 
-func (s *Store) CreateWorkerAndEnroll(w WorkerRecord, initialPrompt string, files []string) (WorkerRecord, int64, error) {
+func (s *Store) CreateWorkerAndEnroll(w WorkerRecord, initialPrompt string, files []string, maxConcurrent int) (WorkerRecord, int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return WorkerRecord{}, 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if maxConcurrent > 0 {
+		var active int
+		if err := tx.QueryRow(`
+			SELECT COUNT(*) FROM workers
+			WHERE space_id = ? AND state IN (?, ?)
+		`, w.SpaceID, string(WorkerStateRunning), string(WorkerStateWaitingAnswer)).Scan(&active); err != nil {
+			return WorkerRecord{}, 0, err
+		}
+		if active >= maxConcurrent {
+			return WorkerRecord{}, 0, fmt.Errorf("concurrency cap reached: %d/%d active workers in this Space", active, maxConcurrent)
+		}
+	}
 
 	now := time.Now().Unix()
 	if w.ID == "" {
@@ -771,6 +827,13 @@ func (s *Store) EnqueueWorkerSendAndEnroll(workerID, message string, files []str
 	}
 	if w.State == WorkerStateArchived {
 		return WorkerRecord{}, 0, fmt.Errorf("worker %s is archived", workerID)
+	}
+	if w.State == WorkerStateWaitingAnswer {
+		qid := ""
+		if w.PendingQuestion != nil {
+			qid = w.PendingQuestion.ID
+		}
+		return WorkerRecord{}, 0, fmt.Errorf("worker %s is waiting for an answer to question %q; call worker_answer instead of worker_send", workerID, qid)
 	}
 	now := time.Now().Unix()
 
@@ -935,19 +998,33 @@ func (s *Store) CompleteWorkerTurn(
 		pqJSON = string(raw)
 	}
 
+	for _, id := range handedInboxIDs {
+		if _, err := tx.Exec(`UPDATE inbox SET status = ? WHERE id = ?`, string(InboxStatusHeard), id); err != nil {
+			return false, "", err
+		}
+	}
+
+	// If more messages were queued for this worker while this turn ran, keep it running
+	// and defer satisfying automatic_wait until the queued turns finish (unless failed/asking/stopped).
+	var remainingWaiting int
+	if err := tx.QueryRow(`
+		SELECT COUNT(*) FROM inbox
+		WHERE target_kind = ? AND target_id = ? AND status = ? AND starts_turn = 1
+	`, string(TargetWorker), w.ID, string(InboxStatusWaiting)).Scan(&remainingWaiting); err != nil {
+		return false, "", err
+	}
+	effectiveState := nextState
+	if remainingWaiting > 0 && nextState == WorkerStateIdle {
+		effectiveState = WorkerStateRunning
+	}
+
 	if _, err := tx.Exec(`
 		UPDATE workers
 		SET state = ?, seq = ?, last_summary = ?, last_error = ?, pending_question_json = ?,
 		    last_used_at = ?, updated_at = ?
 		WHERE id = ?
-	`, string(nextState), nextSeq, compactSummary, errMsg, pqJSON, now, now, w.ID); err != nil {
+	`, string(effectiveState), nextSeq, compactSummary, errMsg, pqJSON, now, now, w.ID); err != nil {
 		return false, "", err
-	}
-
-	for _, id := range handedInboxIDs {
-		if _, err := tx.Exec(`UPDATE inbox SET status = ? WHERE id = ?`, string(InboxStatusHeard), id); err != nil {
-			return false, "", err
-		}
 	}
 
 	msgBody := strings.TrimSpace(fullOutput)
@@ -1000,7 +1077,36 @@ func (s *Store) CompleteWorkerTurn(
 			return false, "", err
 		}
 		wokeSpace = true
-	} else if nextState == WorkerStateIdle || nextState == WorkerStateStopped {
+	} else if effectiveState == WorkerStateFailed || (effectiveState == WorkerStateWaitingAnswer && pendingQ != nil) {
+		// Un-enrolled worker failure or question: wake coordinator immediately so it is never silently lost.
+		snap := spaceWorkers[w.ID]
+		var wp WaitOverPayload
+		if effectiveState == WorkerStateWaitingAnswer && pendingQ != nil {
+			wp = WaitOverPayload{
+				Reason:       WaitWakeWorkerQuestion,
+				Questions:    []WorkerSnapshot{snap},
+				StillWaiting: rec.NextWait.WaitingWorkers,
+			}
+		} else {
+			wp = WaitOverPayload{
+				Reason:           WaitWakeWorkerFailed,
+				Failed:           []CompletedWorkerRecord{completedRecordFromSnapshot(snap)},
+				StillWaiting:     rec.NextWait.WaitingWorkers,
+				CoveredWorkerSeq: map[string]int64{w.ID: nextSeq},
+			}
+		}
+		raw, err := json.Marshal(wp)
+		if err != nil {
+			return false, "", err
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO inbox (target_kind, target_id, kind, status, payload_json, starts_turn, created_at)
+			VALUES (?, ?, ?, ?, ?, 1, ?)
+		`, string(TargetSpace), w.SpaceID, string(InboxKindWaitOver), string(InboxStatusWaiting), string(raw), now); err != nil {
+			return false, "", err
+		}
+		wokeSpace = true
+	} else if effectiveState == WorkerStateIdle || effectiveState == WorkerStateStopped {
 		// Quiet completion notice (starts_turn=0): folds into next user turn if one arrives
 		// before siblings finish, or gets withdrawn by Covers() when wait_over fires.
 		dp := WorkerDonePayload{
@@ -1008,7 +1114,7 @@ func (s *Store) CompleteWorkerTurn(
 			Title:              w.Title,
 			Project:            w.Project,
 			Seq:                nextSeq,
-			State:              string(nextState),
+			State:              string(effectiveState),
 			Summary:            compactSummary,
 			OriginChannelID:    w.OriginChannelID,
 			OriginThreadRootID: w.OriginThreadRootID,
@@ -1044,58 +1150,172 @@ func (s *Store) SetWorkerSession(workerID, sessionID string, lastUsedAt int64) e
 	return err
 }
 
+func (s *Store) ClearWorkerSessionIfMatch(workerID, expectedSessionID string) error {
+	if expectedSessionID == "" {
+		return nil
+	}
+	_, err := s.db.Exec(`
+		UPDATE workers SET session_id = '', last_used_at = 0, updated_at = ?
+		WHERE id = ? AND session_id = ?
+	`, time.Now().Unix(), workerID, expectedSessionID)
+	return err
+}
+
 func (s *Store) SetWorkerState(workerID string, state WorkerState) error {
 	_, err := s.db.Exec(`UPDATE workers SET state = ?, updated_at = ? WHERE id = ?`,
 		string(state), time.Now().Unix(), workerID)
 	return err
 }
 
-func (s *Store) ArchiveWorker(workerID string) (WorkerRecord, error) {
+// StopIdleOrWaitingWorker atomically stops a worker that has no running in-memory turn,
+// withdraws waiting inbox items, increments seq, clears pending_question_json, and reconciles
+// automatic_wait so enrolled siblings can never wedge.
+func (s *Store) StopIdleOrWaitingWorker(workerID string) (WorkerRecord, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	w, err := getWorkerTx(tx, workerID)
 	if err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
+	}
+	if w.State == WorkerStateArchived {
+		return WorkerRecord{}, false, fmt.Errorf("worker %s is archived", workerID)
+	}
+	now := time.Now().Unix()
+	nextSeq := w.Seq + 1
+	if _, err := tx.Exec(`
+		UPDATE inbox SET status = ?
+		WHERE target_kind = ? AND target_id = ? AND status = ?
+	`, string(InboxStatusWithdrawn), string(TargetWorker), w.ID, string(InboxStatusWaiting)); err != nil {
+		return WorkerRecord{}, false, err
+	}
+	if _, err := tx.Exec(`
+		UPDATE workers
+		SET state = ?, seq = ?, pending_question_json = '', last_summary = ?, updated_at = ?
+		WHERE id = ?
+	`, string(WorkerStateStopped), nextSeq, "Stopped by Space coordinator.", now, w.ID); err != nil {
+		return WorkerRecord{}, false, err
+	}
+
+	waitState, err := loadWaitTx(tx, w.SpaceID)
+	if err != nil {
+		return WorkerRecord{}, false, err
+	}
+	spaceWorkers, err := listWorkersMapTx(tx, w.SpaceID)
+	if err != nil {
+		return WorkerRecord{}, false, err
+	}
+	rec := ReconcileWait(waitState, spaceWorkers)
+	if err := saveWaitTx(tx, w.SpaceID, rec.NextWait, now); err != nil {
+		return WorkerRecord{}, false, err
+	}
+	wokeSpace := false
+	if rec.Wake {
+		wp := WaitOverPayload{
+			Reason:           rec.Reason,
+			Completed:        rec.Completed,
+			Failed:           rec.Failed,
+			Questions:        rec.Questions,
+			StillWaiting:     rec.StillWaiting,
+			CoveredWorkerSeq: rec.CoveredWorkerSeq,
+		}
+		raw, err := json.Marshal(wp)
+		if err != nil {
+			return WorkerRecord{}, false, err
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO inbox (target_kind, target_id, kind, status, payload_json, starts_turn, created_at)
+			VALUES (?, ?, ?, ?, ?, 1, ?)
+		`, string(TargetSpace), w.SpaceID, string(InboxKindWaitOver), string(InboxStatusWaiting), string(raw), now); err != nil {
+			return WorkerRecord{}, false, err
+		}
+		wokeSpace = true
+	}
+
+	updated, err := getWorkerTx(tx, workerID)
+	if err != nil {
+		return WorkerRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return WorkerRecord{}, false, err
+	}
+	return updated, wokeSpace, nil
+}
+
+func (s *Store) ArchiveWorker(workerID string) (WorkerRecord, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return WorkerRecord{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	w, err := getWorkerTx(tx, workerID)
+	if err != nil {
+		return WorkerRecord{}, false, err
 	}
 	if w.State.IsActive() {
-		return WorkerRecord{}, fmt.Errorf("cannot archive worker %s while state is %s; stop or wait for it first", workerID, w.State)
+		return WorkerRecord{}, false, fmt.Errorf("cannot archive worker %s while state is %s; stop or wait for it first", workerID, w.State)
 	}
 	var pending int
 	if err := tx.QueryRow(`
 		SELECT COUNT(*) FROM inbox
 		WHERE target_kind = ? AND target_id = ? AND status IN (?, ?)
 	`, string(TargetWorker), workerID, string(InboxStatusWaiting), string(InboxStatusHanded)).Scan(&pending); err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
 	}
 	if pending > 0 {
-		return WorkerRecord{}, fmt.Errorf("cannot archive worker %s while it has %d pending inbox message(s)", workerID, pending)
+		return WorkerRecord{}, false, fmt.Errorf("cannot archive worker %s while it has %d pending inbox message(s)", workerID, pending)
 	}
 	now := time.Now().Unix()
 	if _, err := tx.Exec(`
-		UPDATE workers SET state = ?, session_id = '', archived_at = ?, updated_at = ?
+		UPDATE workers SET state = ?, session_id = '', pending_question_json = '', archived_at = ?, updated_at = ?
 		WHERE id = ?
 	`, string(WorkerStateArchived), now, now, workerID); err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
 	}
 	waitState, err := loadWaitTx(tx, w.SpaceID)
 	if err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
 	}
 	waitState = RemoveWorkerFromWait(waitState, workerID)
+	wokeSpace := false
+	if len(waitState.WaitingWorkers) == 0 && len(waitState.Completed) > 0 {
+		covered := map[string]int64{}
+		for _, c := range waitState.Completed {
+			covered[c.WorkerID] = c.Seq
+		}
+		wp := WaitOverPayload{
+			Reason:           WaitWakeAllDone,
+			Completed:        waitState.Completed,
+			CoveredWorkerSeq: covered,
+		}
+		waitState.Completed = nil
+		raw, err := json.Marshal(wp)
+		if err != nil {
+			return WorkerRecord{}, false, err
+		}
+		if _, err := tx.Exec(`
+			INSERT INTO inbox (target_kind, target_id, kind, status, payload_json, starts_turn, created_at)
+			VALUES (?, ?, ?, ?, ?, 1, ?)
+		`, string(TargetSpace), w.SpaceID, string(InboxKindWaitOver), string(InboxStatusWaiting), string(raw), now); err != nil {
+			return WorkerRecord{}, false, err
+		}
+		wokeSpace = true
+	}
 	if err := saveWaitTx(tx, w.SpaceID, waitState, now); err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return WorkerRecord{}, err
+		return WorkerRecord{}, false, err
 	}
 	w.State = WorkerStateArchived
 	w.SessionID = ""
+	w.PendingQuestion = nil
 	w.ArchivedAt = now
-	return w, nil
+	return w, wokeSpace, nil
 }
 
 func (s *Store) GetWorker(workerID string) (WorkerRecord, error) {

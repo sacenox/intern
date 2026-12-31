@@ -187,6 +187,16 @@ func TestShouldFallbackReplyQuietAutonomousTurns(t *testing.T) {
 			want: FallbackPostText,
 		},
 		{
+			name: "autonomous turn pure housekeeping stays quiet",
+			in:   FallbackInput{HasUserEvent: false, DidHousekeeping: true, ActiveWorkers: 0, AssistantText: "Archived worker and updated MEMORY.md.", StopReason: "end_turn"},
+			want: FallbackNone,
+		},
+		{
+			name: "autonomous turn denied tool with no active workers reports error",
+			in:   FallbackInput{HasUserEvent: false, DeniedTool: "run_command", ActiveWorkers: 0, StopReason: "cancelled"},
+			want: FallbackError,
+		},
+		{
 			name: "autonomous turn with active workers still running stays quiet",
 			in:   FallbackInput{HasUserEvent: false, DispatchedWork: false, ActiveWorkers: 2, AssistantText: "Still waiting."},
 			want: FallbackNone,

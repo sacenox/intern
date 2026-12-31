@@ -77,10 +77,23 @@ func TestHabitatManagerWorktreeScratchFilesAndCleanup(t *testing.T) {
 		t.Fatalf("primary checkout modified: %q (%v)", string(primaryRaw), err)
 	}
 
-	// ChangedFilesInWorktree detects README.md.
+	// ChangedFilesInWorktree detects uncommitted AND committed branch changes.
 	changed := ChangedFilesInWorktree(wtPath)
 	if len(changed) != 1 || changed[0] != "README.md" {
-		t.Fatalf("ChangedFilesInWorktree = %v, want [README.md]", changed)
+		t.Fatalf("ChangedFilesInWorktree uncommitted = %v, want [README.md]", changed)
+	}
+	if err := os.WriteFile(filepath.Join(wtPath, "committed.go"), []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(wtPath, "add", "committed.go"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runGit(wtPath, "commit", "-m", "add committed.go"); err != nil {
+		t.Fatal(err)
+	}
+	changedAfterCommit := ChangedFilesInWorktree(wtPath)
+	if len(changedAfterCommit) != 2 || changedAfterCommit[0] != "README.md" || changedAfterCommit[1] != "committed.go" {
+		t.Fatalf("ChangedFilesInWorktree committed+uncommitted = %v, want [README.md committed.go]", changedAfterCommit)
 	}
 
 	// Copy explicit files from Space files/ into .space-inputs/.
@@ -91,6 +104,21 @@ func TestHabitatManagerWorktreeScratchFilesAndCleanup(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(wtPath, ".space-inputs", "specs", "plan.md"))
 	if err != nil || string(got) != "# Plan\n" {
 		t.Fatalf("copied file mismatch: %q (%v)", string(got), err)
+	}
+
+	// Reject intermediate-directory symlink traversal inside worker .space-inputs/.
+	outsideDir := t.TempDir()
+	if err := os.RemoveAll(filepath.Join(wtPath, ".space-inputs", "specs")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(wtPath, ".space-inputs", "specs")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := hm.CopySpaceFilesToWorker("ch-54", wtPath, []string{"specs/plan.md"}); err == nil {
+		t.Fatal("expected symlink intermediate dir in .space-inputs rejected")
+	}
+	if _, err := os.Stat(filepath.Join(outsideDir, "plan.md")); !os.IsNotExist(err) {
+		t.Fatal("file escaped through symlinked intermediate directory!")
 	}
 
 	// Cleanup removes worktree cleanly.

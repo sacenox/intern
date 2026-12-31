@@ -96,7 +96,7 @@ func TestStoreParallelWorkersWaitBatchingAndMessages(t *testing.T) {
 		Project:         "repo-a",
 		OriginChannelID: 54,
 		OriginMessageID: 10,
-	}, "inspect repo-a", nil)
+	}, "inspect repo-a", nil, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +106,7 @@ func TestStoreParallelWorkersWaitBatchingAndMessages(t *testing.T) {
 		Project:         "repo-b",
 		OriginChannelID: 54,
 		OriginMessageID: 10,
-	}, "inspect repo-b", nil)
+	}, "inspect repo-b", nil, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +159,7 @@ func TestStoreParallelWorkersWaitBatchingAndMessages(t *testing.T) {
 	}
 
 	// Archiving idle worker succeeds; re-sending to archived fails.
-	if _, err := st.ArchiveWorker(w1.ID); err != nil {
+	if _, _, err := st.ArchiveWorker(w1.ID); err != nil {
 		t.Fatalf("ArchiveWorker w1: %v", err)
 	}
 	if _, _, err := st.EnqueueWorkerSendAndEnroll(w1.ID, "more", nil); err == nil {
@@ -175,7 +175,7 @@ func TestStoreWorkerQuestionAndArchiveGuard(t *testing.T) {
 	defer st.Close()
 
 	sp, _ := st.UpsertSpace(55, "alice", true, "private")
-	w, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "deploy"}, "check deploy", nil)
+	w, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "deploy"}, "check deploy", nil, 6)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,8 +188,12 @@ func TestStoreWorkerQuestionAndArchiveGuard(t *testing.T) {
 	if err != nil || !woke {
 		t.Fatalf("worker question must wake space urgently: woke=%v err=%v", woke, err)
 	}
+	// worker_send must be rejected while waiting_answer.
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w.ID, "ignored", nil); err == nil || !strings.Contains(err.Error(), "worker_answer") {
+		t.Fatalf("expected worker_send rejected while waiting_answer, got %v", err)
+	}
 	// Archive must refuse while waiting_answer.
-	if _, err := st.ArchiveWorker(w.ID); err == nil {
+	if _, _, err := st.ArchiveWorker(w.ID); err == nil {
 		t.Fatal("expected archive refused while waiting_answer")
 	}
 	// Answer re-enrolls and queues worker_answer.
@@ -200,5 +204,92 @@ func TestStoreWorkerQuestionAndArchiveGuard(t *testing.T) {
 	wb, err := st.ClaimNextTurn(TargetWorker, w.ID)
 	if err != nil || len(wb) != 1 || wb[0].Kind != InboxKindWorkerAnswer {
 		t.Fatalf("expected worker_answer inbox item, got %+v (%v)", wb, err)
+	}
+}
+
+func TestStoreQueuedWorkerSendDeferredWaitAndUnenrolledFailures(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sp, _ := st.UpsertSpace(60, "dev", false, "shared")
+	w, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "multi"}, "turn 1", nil, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, err := st.ClaimNextTurn(TargetWorker, w.ID)
+	if err != nil || len(b1) != 1 {
+		t.Fatalf("claim turn 1: %+v %v", b1, err)
+	}
+	// Queue a second message while turn 1 is still running.
+	if _, _, err := st.EnqueueWorkerSendAndEnroll(w.ID, "turn 2", nil); err != nil {
+		t.Fatal(err)
+	}
+	// Completing turn 1 must NOT transition to idle or wake Space while turn 2 is waiting!
+	woke, _, err := st.CompleteWorkerTurn(w.ID, []int64{b1[0].ID}, WorkerStateIdle, "out 1", "turn 1 done", "", nil)
+	if err != nil || woke {
+		t.Fatalf("turn 1 completion with queued turn 2 must not wake Space: woke=%v err=%v", woke, err)
+	}
+	gotW, _ := st.GetWorker(w.ID)
+	if gotW.State != WorkerStateRunning {
+		t.Fatalf("worker state = %s, want running while turn 2 is queued", gotW.State)
+	}
+	// Now turn 2 fails -> must wake Space immediately.
+	b2, err := st.ClaimNextTurn(TargetWorker, w.ID)
+	if err != nil || len(b2) != 1 {
+		t.Fatalf("claim turn 2: %+v %v", b2, err)
+	}
+	woke, _, err = st.CompleteWorkerTurn(w.ID, []int64{b2[0].ID}, WorkerStateFailed, "", "boom", "boom", nil)
+	if err != nil || !woke {
+		t.Fatalf("turn 2 failure must wake Space: woke=%v err=%v", woke, err)
+	}
+
+	// Un-enrolled worker failure must still wake Space so failures are never silently dropped.
+	w2, _, err := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "unenrolled"}, "go", nil, 6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Clear wait manually to simulate un-enrolled state, then fail.
+	ub, _ := st.ClaimNextTurn(TargetWorker, w2.ID)
+	_, _ = st.db.Exec(`DELETE FROM waits WHERE space_id = ?`, sp.SpaceID)
+	woke, _, err = st.CompleteWorkerTurn(w2.ID, []int64{ub[0].ID}, WorkerStateFailed, "", "crash", "crash", nil)
+	if err != nil || !woke {
+		t.Fatalf("un-enrolled worker failure must still wake Space: woke=%v err=%v", woke, err)
+	}
+}
+
+func TestStoreStopIdleWorkerAndCompareClearSession(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	sp, _ := st.UpsertSpace(61, "dev", false, "shared")
+	// Compare-and-clear must not clobber a newer session ID.
+	if err := st.SetSpaceSession(sp.SpaceID, "sess-new", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ClearSpaceSessionIfMatch(sp.SpaceID, "sess-old"); err != nil {
+		t.Fatal(err)
+	}
+	spAfter, _ := st.GetSpace(sp.SpaceID)
+	if spAfter.SessionID != "sess-new" {
+		t.Fatalf("ClearSpaceSessionIfMatch clobbered newer session: %q", spAfter.SessionID)
+	}
+
+	// StopIdleOrWaitingWorker reconciles wait and wakes Space when last sibling is stopped.
+	w1, _, _ := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "w1"}, "p1", nil, 6)
+	w2, _, _ := st.CreateWorkerAndEnroll(WorkerRecord{SpaceID: sp.SpaceID, Title: "w2"}, "p2", nil, 6)
+	b1, _ := st.ClaimNextTurn(TargetWorker, w1.ID)
+	woke1, _, _ := st.CompleteWorkerTurn(w1.ID, []int64{b1[0].ID}, WorkerStateIdle, "done", "done", "", nil)
+	if woke1 {
+		t.Fatal("w1 completion should shrink silently while w2 is enrolled")
+	}
+	stopped, woke2, err := st.StopIdleOrWaitingWorker(w2.ID)
+	if err != nil || !woke2 || stopped.State != WorkerStateStopped {
+		t.Fatalf("StopIdleOrWaitingWorker should wake Space for buffered w1: state=%s woke=%v err=%v", stopped.State, woke2, err)
 	}
 }

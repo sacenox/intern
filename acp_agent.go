@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -93,6 +95,7 @@ type acpAgentProc struct {
 	spaceDir   string
 	configPath string
 	exePath    string
+	mcpToken   string
 	cfg        Config
 	logger     *log.Logger
 
@@ -105,7 +108,7 @@ type acpAgentProc struct {
 	turnCancel context.CancelFunc
 }
 
-func newACPAgentProc(role MCPRole, agentKey, spaceID, workerID, cwd, spaceDir, configPath, exePath string, cfg Config, logger *log.Logger) *acpAgentProc {
+func newACPAgentProc(role MCPRole, agentKey, spaceID, workerID, cwd, spaceDir, configPath, exePath, mcpToken string, cfg Config, logger *log.Logger) *acpAgentProc {
 	return &acpAgentProc{
 		role:       role,
 		agentKey:   agentKey,
@@ -115,6 +118,7 @@ func newACPAgentProc(role MCPRole, agentKey, spaceID, workerID, cwd, spaceDir, c
 		spaceDir:   spaceDir,
 		configPath: configPath,
 		exePath:    exePath,
+		mcpToken:   mcpToken,
 		cfg:        cfg,
 		logger:     logger,
 		lastUsed:   time.Now(),
@@ -143,12 +147,19 @@ func (p *acpAgentProc) mcpServersParam() []map[string]any {
 	if p.workerID != "" {
 		args = append(args, "--worker", p.workerID)
 	}
+	env := []map[string]any{}
+	if p.mcpToken != "" {
+		env = append(env, map[string]any{
+			"name":  "INTERN_MCP_TOKEN",
+			"value": p.mcpToken,
+		})
+	}
 	return []map[string]any{
 		{
 			"name":    "intern",
 			"command": p.exePath,
 			"args":    args,
-			"env":     []any{},
+			"env":     env,
 		},
 	}
 }
@@ -464,6 +475,12 @@ func (p *acpAgentProc) LastUsed() time.Time {
 	return p.lastUsed
 }
 
+func (p *acpAgentProc) SessionID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sessionID
+}
+
 // CloseIdle closes the ACP session cleanly via session/close (if supported) and shuts down the subprocess.
 func (p *acpAgentProc) CloseIdle(ctx context.Context) {
 	p.mu.Lock()
@@ -556,8 +573,13 @@ func (p *acpAgentProc) handleRequest(msg acpMessage) {
 		_ = conn.replyError(msg.ID, -32602, "invalid permission params: "+err.Error())
 		return
 	}
-	if isAllowedPermissionForRole(p.role, params.ToolCall, p.spaceDir) {
-		replyACPPermission(conn, p.logger, msg.ID, params.Options, "allow_once", "allow_always")
+	if allowed, allowAlways := isAllowedPermissionForRole(p.role, params.ToolCall, p.spaceDir); allowed {
+		if allowAlways {
+			replyACPPermission(conn, p.logger, msg.ID, params.Options, "allow_once", "allow_always")
+		} else {
+			// Path-scoped coordinator file tools must never be granted allow_always.
+			replyACPPermission(conn, p.logger, msg.ID, params.Options, "allow_once")
+		}
 		return
 	}
 	tool := params.ToolCall.label()
@@ -579,14 +601,17 @@ func replyACPPermission(conn *acpConn, logger *log.Logger, id json.RawMessage, o
 }
 
 // isAllowedPermissionForRole enforces tool and filesystem permission boundaries per role.
-func isAllowedPermissionForRole(role MCPRole, tc acpToolCall, spaceDir string) bool {
+// Returns (allowed, allowAlways). Path-scoped file tools always return allowAlways=false.
+func isAllowedPermissionForRole(role MCPRole, tc acpToolCall, spaceDir string) (allowed bool, allowAlways bool) {
 	if isRoleMCPTool(tc, role) {
-		return true
+		return true, true
 	}
 	if role == MCPRoleCoordinator && spaceDir != "" {
-		return isAllowedCoordinatorSpaceFileTool(tc, spaceDir)
+		if isAllowedCoordinatorSpaceFileTool(tc, spaceDir) {
+			return true, false
+		}
 	}
-	return false
+	return false, false
 }
 
 func isToolInRole(name string, role MCPRole) bool {
@@ -652,62 +677,136 @@ func isAllowedCoordinatorSpaceFileTool(tc acpToolCall, spaceDir string) bool {
 	if !isRead && !isWrite {
 		return false
 	}
-	pathVal := extractToolPath(tc)
-	if pathVal == "" {
+	paths, ok := extractAllToolPaths(tc)
+	if !ok || len(paths) == 0 {
 		return false
-	}
-	var resolved string
-	if filepath.IsAbs(pathVal) {
-		resolved = filepath.Clean(pathVal)
-	} else {
-		resolved = filepath.Clean(filepath.Join(spaceDir, pathVal))
 	}
 	absSpace, err := filepath.Abs(spaceDir)
 	if err != nil {
 		return false
 	}
-	absTarget, err := filepath.Abs(resolved)
+	realSpace, err := filepath.EvalSymlinks(absSpace)
 	if err != nil {
 		return false
 	}
-	if !isPathWithinDir(absTarget, absSpace) {
-		return false
-	}
-	// Reject symlinks escaping spaceDir.
-	if real, err := filepath.EvalSymlinks(absTarget); err == nil {
-		if realSpace, serr := filepath.EvalSymlinks(absSpace); serr == nil {
-			if !isPathWithinDir(real, realSpace) {
-				return false
-			}
+	agentsPath := filepath.Join(realSpace, "AGENTS.md")
+
+	for _, pathVal := range paths {
+		if strings.ContainsRune(pathVal, 0) {
+			return false
 		}
-	}
-	// Never allow editing AGENTS.md (read-only).
-	if isWrite && absTarget == filepath.Join(absSpace, "AGENTS.md") {
-		return false
+		var resolved string
+		if filepath.IsAbs(pathVal) {
+			resolved = filepath.Clean(pathVal)
+		} else {
+			resolved = filepath.Clean(filepath.Join(realSpace, pathVal))
+		}
+		absTarget, err := filepath.Abs(resolved)
+		if err != nil {
+			return false
+		}
+		realTarget, err := resolvePathThroughDeepestAncestor(absTarget)
+		if err != nil {
+			return false
+		}
+		if !isPathWithinDir(realTarget, realSpace) {
+			return false
+		}
+		// Never allow editing AGENTS.md (checked against symlink-resolved path).
+		if isWrite && realTarget == agentsPath {
+			return false
+		}
 	}
 	return true
 }
 
-func extractToolPath(tc acpToolCall) string {
-	keys := []string{"Path", "path", "TargetFile", "target_file", "filePath", "file_path", "DirectoryPath", "dir"}
-	check := func(m map[string]any) string {
-		for _, k := range keys {
-			if v, ok := m[k].(string); ok && strings.TrimSpace(v) != "" {
-				return strings.TrimSpace(v)
+// resolvePathThroughDeepestAncestor walks up from absTarget to the deepest existing ancestor,
+// resolves symlinks on that ancestor (failing closed on any non-ENOENT error), and re-appends
+// the non-existent suffix components so newly created files under symlinked dirs cannot escape.
+func resolvePathThroughDeepestAncestor(absTarget string) (string, error) {
+	cur := filepath.Clean(absTarget)
+	var suffix []string
+	for {
+		_, err := os.Lstat(cur)
+		if err == nil {
+			realAncestor, rerr := filepath.EvalSymlinks(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			for i := len(suffix) - 1; i >= 0; i-- {
+				realAncestor = filepath.Join(realAncestor, suffix[i])
+			}
+			return filepath.Clean(realAncestor), nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		suffix = append(suffix, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func isPathLikeKey(k string) bool {
+	low := strings.ToLower(strings.TrimSpace(k))
+	switch low {
+	case "path", "targetfile", "target_file", "filepath", "file_path",
+		"directorypath", "directory_path", "dir", "directory", "file",
+		"source", "src", "dest", "destination", "target", "paths", "files":
+		return true
+	}
+	return strings.Contains(low, "path") || strings.Contains(low, "file") || strings.HasSuffix(low, "dir")
+}
+
+// extractAllToolPaths extracts every path-like value across both Args and RawInput,
+// preventing multi-key bypasses where a benign key shadows a malicious one.
+func extractAllToolPaths(tc acpToolCall) ([]string, bool) {
+	var out []string
+	ok := true
+	collect := func(m map[string]any) {
+		for k, v := range m {
+			if !isPathLikeKey(k) {
+				continue
+			}
+			switch val := v.(type) {
+			case string:
+				if s := strings.TrimSpace(val); s != "" {
+					out = append(out, s)
+				}
+			case []any:
+				for _, elem := range val {
+					if s, isStr := elem.(string); isStr {
+						if trimmed := strings.TrimSpace(s); trimmed != "" {
+							out = append(out, trimmed)
+						}
+					} else {
+						ok = false
+					}
+				}
+			case []string:
+				for _, s := range val {
+					if trimmed := strings.TrimSpace(s); trimmed != "" {
+						out = append(out, trimmed)
+					}
+				}
+			case nil:
+			default:
+				ok = false
 			}
 		}
-		return ""
 	}
 	if len(tc.Args) > 0 {
-		if p := check(tc.Args); p != "" {
-			return p
-		}
+		collect(tc.Args)
 	}
 	if len(tc.RawInput) > 0 {
 		var raw map[string]any
-		if json.Unmarshal(tc.RawInput, &raw) == nil {
-			return check(raw)
+		if err := json.Unmarshal(tc.RawInput, &raw); err != nil {
+			return nil, false
 		}
+		collect(raw)
 	}
-	return ""
+	return out, ok
 }

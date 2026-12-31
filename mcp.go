@@ -72,7 +72,7 @@ var coordinatorMCPTools = []mcpTool{
 			"type": "object",
 			"properties": map[string]any{
 				"turn":    turnProperty,
-				"path":    map[string]any{"type": "string", "description": "File path (relative to Space files/ or absolute)"},
+				"path":    map[string]any{"type": "string", "description": "Relative file path inside this Space's files/ directory"},
 				"caption": map[string]any{"type": "string", "description": "Optional text caption"},
 				"mode": map[string]any{
 					"type":        "string",

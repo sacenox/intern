@@ -22,6 +22,7 @@ const (
 
 type DaemonClient struct {
 	socketPath string
+	token      string
 	turn       string
 	role       MCPRole
 	spaceID    string
@@ -41,6 +42,12 @@ func newDaemonClient(socketPath string) *DaemonClient {
 			Timeout:   30 * time.Second,
 		},
 	}
+}
+
+func (c *DaemonClient) withToken(token string) *DaemonClient {
+	cp := *c
+	cp.token = token
+	return &cp
 }
 
 func (c *DaemonClient) withTurn(turn string) *DaemonClient {
@@ -72,6 +79,9 @@ func (c *DaemonClient) doJSON(method, path string, reqBody any, out any) error {
 	}
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	if c.turn != "" {
 		req.Header.Set(turnHeader, c.turn)

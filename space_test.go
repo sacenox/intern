@@ -162,3 +162,41 @@ func TestRenderSpaceBriefFixedBudget(t *testing.T) {
 		t.Fatalf("SpaceBrief missing sender attribution warning: %s", brief)
 	}
 }
+
+func TestSpaceUTF8SafePaginationAndConcurrentAppend(t *testing.T) {
+	sm := newSpaceManager(t.TempDir(), t.TempDir())
+	info := SpaceInfo{SpaceID: "ch-99", ChannelID: 99, ChannelName: "dev", Scope: "shared"}
+	if _, _, err := sm.EnsureSpaceDir(info, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Multi-byte UTF-8 runes (emoji = 4 bytes each) must never be split mid-rune.
+	text := "🚀🎉🔥"
+	if _, _, err := sm.WriteSpaceFile(info.SpaceID, "utf8.txt", text); err != nil {
+		t.Fatal(err)
+	}
+	chunk, total, trunc, err := sm.ReadSpaceFile(info.SpaceID, "utf8.txt", 0, 5)
+	if err != nil || total != len(text) || !trunc || chunk != "🚀" {
+		t.Fatalf("UTF-8 safe ReadSpaceFile: chunk=%q total=%d trunc=%v err=%v", chunk, total, trunc, err)
+	}
+	// Concurrent appends must not lose updates.
+	if _, _, err := sm.WriteMemory(info.SpaceID, "", "replace"); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{}, 10)
+	for i := 0; i < 10; i++ {
+		go func() {
+			_, _, _ = sm.WriteMemory(info.SpaceID, "line\n", "append")
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 10; i++ {
+		<-done
+	}
+	mem, _, _, _, err := sm.ReadMemory(info.SpaceID, 0, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(mem, "line") != 10 {
+		t.Fatalf("lost concurrent memory appends: got %d lines in %q", strings.Count(mem, "line"), mem)
+	}
+}

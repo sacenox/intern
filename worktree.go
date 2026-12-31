@@ -102,6 +102,11 @@ func (h *HabitatManager) CreateRepoWorktree(workerID, project, title string) (wo
 	if err != nil {
 		return "", "", fmt.Errorf("project %q has no usable base commit: %w", project, err)
 	}
+	baseSHAOut, err := runGit(repoPath, "rev-parse", baseRef)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve base sha for %q: %w", project, err)
+	}
+	baseSHA := strings.TrimSpace(baseSHAOut)
 	if err := os.MkdirAll(h.WorktreesRoot(), 0o700); err != nil {
 		return "", "", fmt.Errorf("create worktrees root: %w", err)
 	}
@@ -110,7 +115,20 @@ func (h *HabitatManager) CreateRepoWorktree(workerID, project, title string) (wo
 	if _, err := runGit(repoPath, "worktree", "add", "-b", branch, worktreePath, baseRef); err != nil {
 		return "", "", fmt.Errorf("git worktree add for %s: %w", project, err)
 	}
+	if baseSHA != "" {
+		_, _ = runGit(worktreePath, "config", fmt.Sprintf("branch.%s.internBase", branch), baseSHA)
+	}
 	return worktreePath, branch, nil
+}
+
+// DeleteBranch removes a newly created worker branch (used on startup rollback).
+func (h *HabitatManager) DeleteBranch(project, branch string) {
+	if strings.TrimSpace(project) == "" || strings.TrimSpace(branch) == "" {
+		return
+	}
+	if repoPath, err := h.ValidateProjectRepo(project); err == nil {
+		_, _ = runGit(repoPath, "branch", "-D", branch)
+	}
 }
 
 func resolveGitBaseRef(repoPath string) (string, error) {
@@ -141,8 +159,53 @@ func (h *HabitatManager) CreateScratchDir(workerID string) (string, error) {
 	return dir, nil
 }
 
+// verifyNoSymlinkComponents checks that root is a real directory and that every existing
+// path component along rel under root is free of symlinks (and intermediate components are dirs).
+func verifyNoSymlinkComponents(root, rel string) error {
+	st, err := os.Lstat(root)
+	if err != nil {
+		return err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return fmt.Errorf("root %q is not a real directory", root)
+	}
+	cleaned := filepath.Clean(rel)
+	if cleaned == "." || cleaned == "" {
+		return nil
+	}
+	if filepath.IsAbs(cleaned) || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes root", rel)
+	}
+	parts := strings.Split(cleaned, string(filepath.Separator))
+	cur := root
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("invalid path component %q", part)
+		}
+		cur = filepath.Join(cur, part)
+		cst, err := os.Lstat(cur)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if cst.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink not allowed at %q", part)
+		}
+		isLast := i == len(parts)-1
+		if !isLast && !cst.IsDir() {
+			return fmt.Errorf("component %q is not a directory", part)
+		}
+		if isLast && cst.IsDir() {
+			return fmt.Errorf("destination %q is a directory", rel)
+		}
+	}
+	return nil
+}
+
 // CopySpaceFilesToWorker copies specified relative files from <space_dir>/files/ into
-// <workerCwd>/.space-inputs/<rel> without following symlinks.
+// <workerCwd>/.space-inputs/<rel> without following symlinks at any component.
 func (h *HabitatManager) CopySpaceFilesToWorker(spaceID, workerCwd string, files []string) ([]string, error) {
 	if len(files) == 0 {
 		return nil, nil
@@ -150,9 +213,18 @@ func (h *HabitatManager) CopySpaceFilesToWorker(spaceID, workerCwd string, files
 	if h.spaces == nil {
 		return nil, errors.New("space manager unavailable")
 	}
+	if err := verifyNoSymlinkComponents(workerCwd, ".space-inputs"); err != nil {
+		// Allow .space-inputs to exist as a real directory.
+		if st, lerr := os.Lstat(filepath.Join(workerCwd, ".space-inputs")); lerr != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return nil, fmt.Errorf(".space-inputs check failed: %w", err)
+		}
+	}
 	inputsRoot := filepath.Join(workerCwd, ".space-inputs")
 	if err := os.MkdirAll(inputsRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create .space-inputs: %w", err)
+	}
+	if st, err := os.Lstat(inputsRoot); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return nil, errors.New(".space-inputs is not a real directory")
 	}
 	var copied []string
 	seen := map[string]bool{}
@@ -165,9 +237,13 @@ func (h *HabitatManager) CopySpaceFilesToWorker(spaceID, workerCwd string, files
 			continue
 		}
 		seen[normRel] = true
-		data, err := readNoFollow(srcPath)
+		data, err := readNoFollow(srcPath, SpaceFileMaxOnDisk)
 		if err != nil {
 			return nil, fmt.Errorf("read space file %q: %w", normRel, err)
+		}
+		relUnderWorker := filepath.Join(".space-inputs", filepath.FromSlash(normRel))
+		if err := verifyNoSymlinkComponents(workerCwd, relUnderWorker); err != nil {
+			return nil, fmt.Errorf("destination %q rejected: %w", normRel, err)
 		}
 		dstPath := filepath.Join(inputsRoot, filepath.FromSlash(normRel))
 		if !isPathWithinDir(dstPath, inputsRoot) {
@@ -176,10 +252,14 @@ func (h *HabitatManager) CopySpaceFilesToWorker(spaceID, workerCwd string, files
 		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
 			return nil, fmt.Errorf("mkdir for %q: %w", normRel, err)
 		}
+		// Re-verify full component chain after MkdirAll before writing.
+		if err := verifyNoSymlinkComponents(workerCwd, relUnderWorker); err != nil {
+			return nil, fmt.Errorf("destination %q symlink check after mkdir: %w", normRel, err)
+		}
 		if err := writeNoFollowFile(dstPath, data, 0o600); err != nil {
 			return nil, fmt.Errorf("write .space-inputs/%s: %w", normRel, err)
 		}
-		copied = append(copied, filepath.ToSlash(filepath.Join(".space-inputs", normRel)))
+		copied = append(copied, filepath.ToSlash(relUnderWorker))
 	}
 	return copied, nil
 }
@@ -210,15 +290,25 @@ func (h *HabitatManager) CleanupHabitat(project, habitatPath string) error {
 	if err != nil {
 		return err
 	}
-	inWorktrees := isPathWithinDir(absPath, h.WorktreesRoot()) && absPath != filepath.Clean(h.WorktreesRoot())
-	inScratch := isPathWithinDir(absPath, h.ScratchRoot()) && absPath != filepath.Clean(h.ScratchRoot())
+	absWorktrees, err := filepath.Abs(h.WorktreesRoot())
+	if err != nil {
+		return err
+	}
+	absScratch, err := filepath.Abs(h.ScratchRoot())
+	if err != nil {
+		return err
+	}
+	inWorktrees := isPathWithinDir(absPath, absWorktrees) && absPath != absWorktrees
+	inScratch := isPathWithinDir(absPath, absScratch) && absPath != absScratch
 	if !inWorktrees && !inScratch {
 		return fmt.Errorf("refusing to clean habitat path %q outside intern state dir", habitatPath)
 	}
 	if inWorktrees && project != "" {
 		if repoPath, err := h.ValidateProjectRepo(project); err == nil {
 			if _, rmErr := runGit(repoPath, "worktree", "remove", "--force", absPath); rmErr != nil {
-				_ = os.RemoveAll(absPath)
+				if removeErr := os.RemoveAll(absPath); removeErr != nil {
+					return removeErr
+				}
 				_, _ = runGit(repoPath, "worktree", "prune")
 			}
 			return nil
@@ -227,7 +317,7 @@ func (h *HabitatManager) CleanupHabitat(project, habitatPath string) error {
 	return os.RemoveAll(absPath)
 }
 
-// ChangedFilesInWorktree lists uncommitted and branch-committed files in a git worktree.
+// ChangedFilesInWorktree lists uncommitted changes plus committed changes on the worker's branch.
 func ChangedFilesInWorktree(worktreePath string) []string {
 	if strings.TrimSpace(worktreePath) == "" {
 		return nil
@@ -260,12 +350,42 @@ func ChangedFilesInWorktree(worktreePath string) []string {
 			addLine(line)
 		}
 	}
+	// Include committed changes on the worker's branch relative to its base commit.
+	baseRef := worktreeBaseCommit(worktreePath)
+	if baseRef != "" {
+		if out, err := runGit(worktreePath, "diff", "--name-only", baseRef+"..HEAD"); err == nil {
+			for _, line := range strings.Split(out, "\n") {
+				addLine(line)
+			}
+		}
+	}
 	var out []string
 	for p := range seen {
 		out = append(out, p)
 	}
 	sort.Strings(out)
 	return out
+}
+
+func worktreeBaseCommit(worktreePath string) string {
+	if brOut, err := runGit(worktreePath, "rev-parse", "--abbrev-ref", "HEAD"); err == nil {
+		branch := strings.TrimSpace(brOut)
+		if branch != "" && branch != "HEAD" {
+			if baseOut, err := runGit(worktreePath, "config", "--get", fmt.Sprintf("branch.%s.internBase", branch)); err == nil {
+				if sha := strings.TrimSpace(baseOut); sha != "" {
+					return sha
+				}
+			}
+		}
+	}
+	for _, candidate := range []string{"origin/HEAD", "main", "master"} {
+		if out, err := runGit(worktreePath, "merge-base", "HEAD", candidate); err == nil {
+			if sha := strings.TrimSpace(out); sha != "" {
+				return sha
+			}
+		}
+	}
+	return ""
 }
 
 func isPathWithinDir(target, dir string) bool {

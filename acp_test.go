@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -154,8 +157,8 @@ func TestAntigravityDetectionAndSessionMeta(t *testing.T) {
 	if !agyConn.isAntigravity() || !agyConn.usesAntigravitySystemPrompt() {
 		t.Fatal("expected AGY detection and systemPrompt.append support")
 	}
-	coordProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", "/tmp", "/tmp", "", "intern", Config{}, nil)
-	workerProc := newACPAgentProc(MCPRoleWorker, "worker:w-1", "ch-1", "w-1", "/tmp", "/tmp", "", "intern", Config{}, nil)
+	coordProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", "/tmp", "/tmp", "", "intern", "tok-coord", Config{}, nil)
+	workerProc := newACPAgentProc(MCPRoleWorker, "worker:w-1", "ch-1", "w-1", "/tmp", "/tmp", "", "intern", "tok-worker", Config{}, nil)
 
 	for _, method := range []string{"session/new", "session/resume"} {
 		meta := coordProc.sessionMeta(agyConn, method)
@@ -206,28 +209,51 @@ func TestAssistantTextKeepsFinalMessage(t *testing.T) {
 
 func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 	spaceDir := t.TempDir()
+	outsideDir := t.TempDir()
+	// Create symlink inside spaceDir pointing outside and symlink pointing to AGENTS.md.
+	if err := os.WriteFile(filepath.Join(spaceDir, "AGENTS.md"), []byte("rules"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(spaceDir, "escape-dir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(spaceDir, "AGENTS.md"), filepath.Join(spaceDir, "agents-link.md")); err != nil {
+		t.Fatal(err)
+	}
 
 	// Coordinator allowed tools: intern_*, worker_*, space_*, and file ops inside spaceDir (not AGENTS.md).
 	coordCases := []struct {
-		call acpToolCall
-		want bool
+		call       acpToolCall
+		wantAllow  bool
+		wantAlways bool
 	}{
-		{acpToolCall{Name: "intern_reply"}, true},
-		{acpToolCall{Name: "worker_start"}, true},
-		{acpToolCall{Name: "mcp_intern_worker_start"}, true},
-		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_start"}}, true},
-		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_ask"}}, false},
-		{acpToolCall{Name: "read_file", Args: map[string]any{"Path": spaceDir + "/AGENTS.md"}}, true},
-		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/MEMORY.md"}}, true},
-		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/files/report.md"}}, true},
-		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/AGENTS.md"}}, false},
-		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": "/tmp/outside.txt"}}, false},
-		{acpToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "ls"}}, false},
-		{acpToolCall{Name: "execute", Title: "intern_x; touch pwned"}, false},
+		{acpToolCall{Name: "intern_reply"}, true, true},
+		{acpToolCall{Name: "worker_start"}, true, true},
+		{acpToolCall{Name: "mcp_intern_worker_start"}, true, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_start"}}, true, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_ask"}}, false, false},
+		{acpToolCall{Name: "read_file", Args: map[string]any{"Path": spaceDir + "/AGENTS.md"}}, true, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/MEMORY.md"}}, true, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/files/new-subdir/report.md"}}, true, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/AGENTS.md"}}, false, false},
+		// Symlink pointing to AGENTS.md must be rejected for write.
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/agents-link.md"}}, false, false},
+		// New file inside symlinked directory escaping spaceDir must be rejected.
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": spaceDir + "/escape-dir/newfile.txt"}}, false, false},
+		// Multi-key bypass: benign Path in Args + escaping target_file in RawInput must be rejected.
+		{acpToolCall{
+			Name:     "write_file",
+			Args:     map[string]any{"Path": spaceDir + "/MEMORY.md"},
+			RawInput: json.RawMessage(`{"Path":"` + spaceDir + `/MEMORY.md","target_file":"` + outsideDir + `/pwn.txt"}`),
+		}, false, false},
+		{acpToolCall{Name: "write_file", Args: map[string]any{"Path": "/tmp/outside.txt"}}, false, false},
+		{acpToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "ls"}}, false, false},
+		{acpToolCall{Name: "execute", Title: "intern_x; touch pwned"}, false, false},
 	}
 	for _, tc := range coordCases {
-		if got := isAllowedPermissionForRole(MCPRoleCoordinator, tc.call, spaceDir); got != tc.want {
-			t.Errorf("coordinator permission(%+v) = %v, want %v", tc.call, got, tc.want)
+		gotAllow, gotAlways := isAllowedPermissionForRole(MCPRoleCoordinator, tc.call, spaceDir)
+		if gotAllow != tc.wantAllow || gotAlways != tc.wantAlways {
+			t.Errorf("coordinator permission(%+v) = (%v, %v), want (%v, %v)", tc.call, gotAllow, gotAlways, tc.wantAllow, tc.wantAlways)
 		}
 	}
 
@@ -247,7 +273,7 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 		{acpToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "echo hi"}}, false},
 	}
 	for _, tc := range workerCases {
-		if got := isAllowedPermissionForRole(MCPRoleWorker, tc.call, spaceDir); got != tc.want {
+		if got, _ := isAllowedPermissionForRole(MCPRoleWorker, tc.call, spaceDir); got != tc.want {
 			t.Errorf("worker permission(%+v) = %v, want %v", tc.call, got, tc.want)
 		}
 	}
@@ -277,5 +303,26 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 	gotOther := acpCommandForRole(MCPRoleCoordinator, []string{"opencode", "acp"})
 	if len(gotOther) != 2 {
 		t.Fatalf("acpCommandForRole opencode = %v, want unchanged", gotOther)
+	}
+
+	// mcpServersParam passes INTERN_MCP_TOKEN via MCP server env only.
+	coordProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", spaceDir, spaceDir, "", "intern", "secret-token", Config{}, nil)
+	servers := coordProc.mcpServersParam()
+	envList, _ := servers[0]["env"].([]map[string]any)
+	if len(envList) != 1 || envList[0]["name"] != "INTERN_MCP_TOKEN" || envList[0]["value"] != "secret-token" {
+		t.Fatalf("unexpected mcpServers env: %#v", servers)
+	}
+}
+
+func TestACPConnCallReturnsImmediatelyWhenAlreadyClosed(t *testing.T) {
+	done := make(chan struct{})
+	close(done)
+	c := &acpConn{
+		pending: map[string]chan acpMessage{},
+		closed:  true,
+		done:    done,
+	}
+	if _, err := c.call(context.Background(), "ping", nil); err == nil {
+		t.Fatal("expected immediate error calling closed acpConn")
 	}
 }

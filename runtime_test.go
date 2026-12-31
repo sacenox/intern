@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -29,6 +30,7 @@ func newTestDaemonHTTP(t *testing.T) (*Daemon, *http.ServeMux, string) {
 	cfg := Config{
 		ReposDir:             reposDir,
 		StateDir:             stateDir,
+		SocketPath:           filepath.Join(stateDir, "intern.sock"),
 		AllowedChannels:      []string{"*"},
 		AllowedDMUsers:       []string{"*"},
 		MaxConcurrentWorkers: 2,
@@ -39,13 +41,16 @@ func newTestDaemonHTTP(t *testing.T) (*Daemon, *http.ServeMux, string) {
 		spaces:     sm,
 		habitats:   hm,
 		logger:     log.New(io.Discard, "", 0),
-		localPaths: localPrivatePaths(reposDir),
+		localPaths: localPrivatePaths(cfg.ReposDir, cfg.StateDir, cfg.SocketPath),
 		channels:   map[int64]IrvcChannel{},
+		tokens:     map[string]mcpPrincipal{},
 	}
 	d.runtime = newRuntime(d, st, sm, hm, "")
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", d.handleStatus)
+	mux.HandleFunc("POST /upload", d.handleUpload)
+	mux.HandleFunc("POST /react", d.handleReact)
 	mux.HandleFunc("GET /space/context", d.handleSpaceContext)
 	mux.HandleFunc("POST /space/memory", d.handleSpaceMemoryWrite)
 	mux.HandleFunc("GET /space/file", d.handleSpaceFileRead)
@@ -81,21 +86,50 @@ func doReq(t *testing.T, mux *http.ServeMux, method, path string, headers map[st
 	return rec
 }
 
-func TestDaemonHTTPRoleIsolationAndConcurrencyCap(t *testing.T) {
+func TestDaemonHTTPBearerAuthRoleIsolationAndConcurrencyCap(t *testing.T) {
 	d, mux, _ := newTestDaemonHTTP(t)
 	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 54, Type: "text", Name: "alpha-dev"})
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	coordHdr := map[string]string{
-		roleHeader:  string(MCPRoleCoordinator),
-		spaceHeader: sp.SpaceID,
+	spOther, err := d.runtime.EnsureSpace(IrvcChannel{ID: 55, Type: "dm", Name: "alice"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	workerHdr := map[string]string{
-		roleHeader:   string(MCPRoleWorker),
-		spaceHeader:  sp.SpaceID,
-		workerHeader: "w-test",
+
+	// Unauthenticated requests to MCP endpoints MUST fail closed with 403 (never default to coordinator).
+	for _, tc := range []struct{ method, path string }{
+		{"GET", "/space/context"},
+		{"POST", "/space/memory"},
+		{"POST", "/worker/start"},
+		{"POST", "/worker/ask"},
+		{"POST", "/upload"},
+	} {
+		if rec := doReq(t, mux, tc.method, tc.path, map[string]string{
+			roleHeader:  string(MCPRoleCoordinator),
+			spaceHeader: sp.SpaceID,
+		}, map[string]any{}); rec.Code != http.StatusForbidden {
+			t.Errorf("unauthenticated %s %s expected 403, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+	// GET /status stays accessible to local intern status CLI without a bearer token.
+	if rec := doReq(t, mux, "GET", "/status", nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("GET /status without token expected 200, got %d", rec.Code)
+	}
+
+	coordTok := d.issueMCPToken(MCPRoleCoordinator, sp.SpaceID, "")
+	coordHdr := map[string]string{
+		"Authorization": "Bearer " + coordTok,
+		roleHeader:      string(MCPRoleCoordinator),
+		spaceHeader:     sp.SpaceID,
+	}
+
+	// Spoofing a different Space in header must fail with 403.
+	if rec := doReq(t, mux, "GET", "/space/context", map[string]string{
+		"Authorization": "Bearer " + coordTok,
+		spaceHeader:     spOther.SpaceID,
+	}, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("space header spoof expected 403, got %d", rec.Code)
 	}
 
 	// Coordinator can write MEMORY.md and files/.
@@ -108,9 +142,47 @@ func TestDaemonHTTPRoleIsolationAndConcurrencyCap(t *testing.T) {
 		t.Fatalf("coordinator file write failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Worker can read space_context and space_file_read, but is forbidden from writing memory/files or starting workers.
-	if rec := doReq(t, mux, "GET", "/space/context", workerHdr, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "Prefers Go.") {
-		t.Fatalf("worker space_context failed: %d %s", rec.Code, rec.Body.String())
+	// Start 2 workers (hits MaxConcurrentWorkers=2), 3rd must be rejected.
+	r1 := doReq(t, mux, "POST", "/worker/start", coordHdr, map[string]any{
+		"title": "repo-task", "prompt": "check demo", "project": "demo", "files": []string{"spec.md"},
+	})
+	if r1.Code != 200 {
+		t.Fatalf("worker 1 start failed: %d %s", r1.Code, r1.Body.String())
+	}
+	var w1Resp struct {
+		Worker WorkerRecord `json:"worker"`
+	}
+	_ = json.Unmarshal(r1.Body.Bytes(), &w1Resp)
+
+	r2 := doReq(t, mux, "POST", "/worker/start", coordHdr, map[string]any{
+		"title": "scratch-task", "prompt": "analyze",
+	})
+	if r2.Code != 200 {
+		t.Fatalf("worker 2 start failed: %d %s", r2.Code, r2.Body.String())
+	}
+	r3 := doReq(t, mux, "POST", "/worker/start", coordHdr, map[string]any{
+		"title": "overflow", "prompt": "too many",
+	})
+	if r3.Code != 400 || !strings.Contains(r3.Body.String(), "concurrency cap") {
+		t.Fatalf("worker 3 expected concurrency cap error, got %d %s", r3.Code, r3.Body.String())
+	}
+
+	// Worker token bound to real worker w1 in sp.
+	workerTok := d.issueMCPToken(MCPRoleWorker, sp.SpaceID, w1Resp.Worker.ID)
+	workerHdr := map[string]string{
+		"Authorization": "Bearer " + workerTok,
+		roleHeader:      string(MCPRoleWorker),
+		spaceHeader:     sp.SpaceID,
+		workerHeader:    w1Resp.Worker.ID,
+	}
+
+	// Worker can read space_context (without repos leak) and space_file_read, but is forbidden from writes/starts.
+	ctxRec := doReq(t, mux, "GET", "/space/context", workerHdr, nil)
+	if ctxRec.Code != 200 || !strings.Contains(ctxRec.Body.String(), "Prefers Go.") {
+		t.Fatalf("worker space_context failed: %d %s", ctxRec.Code, ctxRec.Body.String())
+	}
+	if strings.Contains(ctxRec.Body.String(), `"repos"`) {
+		t.Fatalf("worker space_context must not leak repos list: %s", ctxRec.Body.String())
 	}
 	if rec := doReq(t, mux, "GET", "/space/file?path=spec.md", workerHdr, nil); rec.Code != 200 || !strings.Contains(rec.Body.String(), "spec body") {
 		t.Fatalf("worker space_file_read failed: %d %s", rec.Code, rec.Body.String())
@@ -128,29 +200,17 @@ func TestDaemonHTTPRoleIsolationAndConcurrencyCap(t *testing.T) {
 		}
 	}
 
+	// Worker token pointing to wrong Space must fail ownership check with 403.
+	badWorkerTok := d.issueMCPToken(MCPRoleWorker, spOther.SpaceID, w1Resp.Worker.ID)
+	if rec := doReq(t, mux, "GET", "/space/context", map[string]string{
+		"Authorization": "Bearer " + badWorkerTok,
+	}, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-space worker token expected 403, got %d", rec.Code)
+	}
+
 	// Coordinator cannot call worker_ask.
 	if rec := doReq(t, mux, "POST", "/worker/ask", coordHdr, map[string]any{"question": "hi"}); rec.Code != http.StatusForbidden {
 		t.Fatalf("coordinator worker_ask expected 403, got %d", rec.Code)
-	}
-
-	// Start 2 workers (hits MaxConcurrentWorkers=2), 3rd must be rejected.
-	r1 := doReq(t, mux, "POST", "/worker/start", coordHdr, map[string]any{
-		"title": "repo-task", "prompt": "check demo", "project": "demo", "files": []string{"spec.md"},
-	})
-	if r1.Code != 200 {
-		t.Fatalf("worker 1 start failed: %d %s", r1.Code, r1.Body.String())
-	}
-	r2 := doReq(t, mux, "POST", "/worker/start", coordHdr, map[string]any{
-		"title": "scratch-task", "prompt": "analyze",
-	})
-	if r2.Code != 200 {
-		t.Fatalf("worker 2 start failed: %d %s", r2.Code, r2.Body.String())
-	}
-	r3 := doReq(t, mux, "POST", "/worker/start", coordHdr, map[string]any{
-		"title": "overflow", "prompt": "too many",
-	})
-	if r3.Code != 400 || !strings.Contains(r3.Body.String(), "concurrency cap") {
-		t.Fatalf("worker 3 expected concurrency cap error, got %d %s", r3.Code, r3.Body.String())
 	}
 
 	// Status reports spaces and workers accurately.
@@ -162,7 +222,131 @@ func TestDaemonHTTPRoleIsolationAndConcurrencyCap(t *testing.T) {
 	if err := json.Unmarshal(stRec.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Spaces != 1 || st.Workers != 2 || st.ActiveWorkers != 2 {
+	if st.Spaces != 2 || st.Workers != 2 || st.ActiveWorkers != 2 {
 		t.Fatalf("unexpected status: %+v", st)
+	}
+}
+
+func TestResolveUploadPathRestrictsToSpaceFilesOnly(t *testing.T) {
+	d, _, reposDir := newTestDaemonHTTP(t)
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 54, Type: "text", Name: "alpha-dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.spaces.WriteSpaceFile(sp.SpaceID, "chart.png", "pngdata"); err != nil {
+		t.Fatal(err)
+	}
+	// Create a file in repos_dir and a symlink inside files/ pointing outside.
+	repoFile := filepath.Join(reposDir, "secret.txt")
+	if err := os.WriteFile(repoFile, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(repoFile, filepath.Join(d.spaces.FilesDir(sp.SpaceID), "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Relative file inside files/ succeeds.
+	got, err := d.runtime.resolveUploadPath(sp.SpaceID, "chart.png")
+	if err != nil || !strings.HasSuffix(got, filepath.Join("files", "chart.png")) {
+		t.Fatalf("valid Space file upload failed: got=%q err=%v", got, err)
+	}
+
+	// Reject arbitrary absolute paths, repos_dir files, traversal, MEMORY.md, and symlinks.
+	for _, bad := range []string{
+		"/etc/passwd",
+		repoFile,
+		filepath.Join(d.spaces.FilesDir(sp.SpaceID), "chart.png"),
+		"../MEMORY.md",
+		"secret.txt",
+		"leak.txt",
+	} {
+		if p, err := d.runtime.resolveUploadPath(sp.SpaceID, bad); err == nil {
+			t.Errorf("expected upload path %q rejected, got %q", bad, p)
+		}
+	}
+}
+
+func TestHandleReactCrossChannelAndUploadFilenameGuardrail(t *testing.T) {
+	// Fake IRVC server returning a message in channel 999 for /api/messages/777/thread.
+	irvcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/messages/777/thread" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"root":    IrvcMessage{ID: 777, ChannelID: 999, Body: "other channel"},
+				"replies": []IrvcMessage{},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer irvcSrv.Close()
+
+	d, mux, _ := newTestDaemonHTTP(t)
+	d.irvc = newIrvcClient(irvcSrv.URL, "irvc_test_secret_token")
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 54, Type: "text", Name: "alpha-dev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Register an active Space turn.
+	ev := QueueEvent{ChannelID: 54, ChannelType: "text", MessageID: 100}
+	turn := &spaceTurn{
+		turnID:          "ch-54:100",
+		space:           sp,
+		primaryEvent:    &ev,
+		originChannelID: 54,
+		originMessageID: 100,
+	}
+	d.runtime.mu.Lock()
+	d.runtime.activeSpaceByID[sp.SpaceID] = turn
+	d.runtime.activeSpaceByTurn[turn.turnID] = turn
+	d.runtime.mu.Unlock()
+
+	tok := d.issueMCPToken(MCPRoleCoordinator, sp.SpaceID, "")
+	hdr := map[string]string{
+		"Authorization": "Bearer " + tok,
+		turnHeader:      turn.turnID,
+	}
+
+	// Reacting to a message in another channel (channel 999 != 54) must be rejected with 403.
+	rec := doReq(t, mux, "POST", "/react", hdr, map[string]any{"messageId": 777, "reaction": "👍"})
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-channel react expected 403, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Uploading a file whose filename contains a secret token must be blocked before upload.
+	secretName := "leak-irvc_abcdef123456.txt"
+	if _, _, err := d.spaces.WriteSpaceFile(sp.SpaceID, secretName, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	upRec := doReq(t, mux, "POST", "/upload", hdr, map[string]any{"path": secretName, "caption": "clean caption"})
+	if upRec.Code != http.StatusBadRequest || !strings.Contains(upRec.Body.String(), "blocked") {
+		t.Fatalf("upload with secret filename expected 400 blocked, got %d: %s", upRec.Code, upRec.Body.String())
+	}
+
+	// Starting a DM work thread updates originThreadRootID for subsequent worker_start calls.
+	turn.markReplied(true, 100)
+	_, tid, _ := turn.originSnapshot()
+	if tid != 100 {
+		t.Fatalf("expected originThreadRootID updated to 100, got %d", tid)
+	}
+
+	// StopWorker must NOT mark dispatchedWork on the active turn.
+	r1 := doReq(t, mux, "POST", "/worker/start", hdr, map[string]any{"title": "stop-me", "prompt": "hi"})
+	if r1.Code != 200 {
+		t.Fatalf("worker start: %d %s", r1.Code, r1.Body.String())
+	}
+	var wResp struct {
+		Worker WorkerRecord `json:"worker"`
+	}
+	_ = json.Unmarshal(r1.Body.Bytes(), &wResp)
+	// Reset dispatchedWork and verify StopWorker leaves it false.
+	turn.mu.Lock()
+	turn.dispatchedWork = false
+	turn.mu.Unlock()
+	stopRec := doReq(t, mux, "POST", "/worker/stop", hdr, map[string]any{"worker": wResp.Worker.ID})
+	if stopRec.Code != 200 {
+		t.Fatalf("worker stop: %d %s", stopRec.Code, stopRec.Body.String())
+	}
+	if turn.didDispatchWork() {
+		t.Fatal("StopWorker must not set dispatchedWork on the Space turn")
 	}
 }

@@ -130,6 +130,7 @@ type acpConn struct {
 	nextID    atomic.Int64
 	pendingMu sync.Mutex
 	pending   map[string]chan acpMessage
+	closed    bool
 	done      chan struct{}
 	readErr   error
 	logger    *log.Logger
@@ -151,7 +152,7 @@ func startACPConn(
 	}
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = envWithout(os.Environ(), "INTERN_IRVC_TOKEN")
+	cmd.Env = envWithout(os.Environ(), "INTERN_IRVC_TOKEN", "INTERN_MCP_TOKEN")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -199,6 +200,7 @@ func (c *acpConn) readLoop(r io.Reader) {
 	defer func() {
 		_ = c.cmd.Wait()
 		c.pendingMu.Lock()
+		c.closed = true
 		for k, ch := range c.pending {
 			close(ch)
 			delete(c.pending, k)
@@ -291,6 +293,13 @@ func (c *acpConn) call(ctx context.Context, method string, params any) (json.Raw
 	key := normalizeRPCID(idRaw)
 	ch := make(chan acpMessage, 1)
 	c.pendingMu.Lock()
+	if c.closed {
+		c.pendingMu.Unlock()
+		if c.readErr != nil {
+			return nil, fmt.Errorf("acp process closed before %s: %w", method, c.readErr)
+		}
+		return nil, fmt.Errorf("acp process closed before %s", method)
+	}
 	c.pending[key] = ch
 	c.pendingMu.Unlock()
 
@@ -318,6 +327,14 @@ func (c *acpConn) call(ctx context.Context, method string, params any) (json.Raw
 			return nil, agentError{method: method, rpcError: *resp.Error}
 		}
 		return resp.Result, nil
+	case <-c.done:
+		c.pendingMu.Lock()
+		delete(c.pending, key)
+		c.pendingMu.Unlock()
+		if c.readErr != nil {
+			return nil, fmt.Errorf("acp process closed during %s: %w", method, c.readErr)
+		}
+		return nil, fmt.Errorf("acp process closed during %s", method)
 	case <-ctx.Done():
 		c.pendingMu.Lock()
 		delete(c.pending, key)

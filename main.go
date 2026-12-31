@@ -110,7 +110,7 @@ func runCLI(args []string) error {
 		if err != nil {
 			return err
 		}
-		client := newDaemonClient(cfg.SocketPath)
+		client := newDaemonClient(cfg.SocketPath).withToken(strings.TrimSpace(os.Getenv("INTERN_MCP_TOKEN")))
 		return runMCP(client, MCPConfig{
 			Role:     role,
 			SpaceID:  strings.TrimSpace(*spaceFlag),

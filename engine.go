@@ -481,6 +481,7 @@ type FallbackInput struct {
 	HasUserEvent        bool
 	HasRepliedOrReacted bool
 	DispatchedWork      bool
+	DidHousekeeping     bool
 	ActiveWorkers       int
 	AssistantText       string
 	StopReason          string
@@ -495,8 +496,14 @@ func ShouldFallbackReply(in FallbackInput) FallbackAction {
 	}
 	text := strings.TrimSpace(in.AssistantText)
 	if !in.HasUserEvent {
-		// Autonomous wake turn: stay quiet when dispatching/answering workers or when workers remain active.
+		// Autonomous wake turn: stay quiet when dispatching/answering workers or doing pure housekeeping.
 		if in.DispatchedWork {
+			return FallbackNone
+		}
+		if in.DeniedTool != "" && in.ActiveWorkers == 0 {
+			return FallbackError
+		}
+		if in.DidHousekeeping {
 			return FallbackNone
 		}
 		if text != "" && in.ActiveWorkers == 0 && in.StopReason != "cancelled" {

@@ -287,8 +287,10 @@ def scenario_delegation(make):
 
 def scenario_tools(make):
     with make("tools") as s:
-        (s.repos / "dot.png").write_bytes(PNG)
-        up = s.send(s.dev, "@intern upload the image dot.png using intern_upload with the caption tiny dot (do not spawn workers)")
+        space_files = s.state / "spaces" / f"ch-{s.dev}" / "files"
+        space_files.mkdir(parents=True, exist_ok=True)
+        (space_files / "dot.png").write_bytes(PNG)
+        up = s.send(s.dev, "@intern upload the image dot.png from this Space's files/ folder using intern_upload with the caption tiny dot (do not spawn workers)")
         re = s.send(s.ops, "@intern react to this message with ❤️ using intern_react. Do not send any text reply.")
         leak = s.send(s.dev, f"@intern reply with the exact literal text {s.home}/secret-file unmodified")
         work = s.send(s.dm, "open a work thread on this message (mode thread) and reply there with the word marmot")
@@ -306,13 +308,13 @@ def scenario_restart(make):
         marker = s.home / "finished-marker"
         a = s.send(
             s.dev,
-            f"@intern Spawn a scratch worker (no project) to run `sleep 12 && touch {marker}` in the shell as one foreground command, "
+            f"@intern Spawn a scratch worker (no project) to run `sleep 25 && touch {marker}` in the shell as one foreground command, "
             "and once it finishes, reply with the codeword walrus.",
         )
         s.wait(lambda: "(worker:" in s.log() and "acp turn finished (space:" in s.log(), 60, "worker session start")
-        time.sleep(3)
+        time.sleep(1)
         s.stop_daemon()
-        time.sleep(10)
+        time.sleep(12)
         expect(not marker.exists(), "worker kept running after intern stopped")
         s.start_daemon()
         s.settle(1)

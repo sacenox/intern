@@ -72,6 +72,13 @@ func TestCheckOutboundContent(t *testing.T) {
 	if err := checkOutboundContent("shared", "Fixed the retry backoff in the daemon and tests pass.", secrets, paths, "archbox"); err != nil {
 		t.Fatalf("clean shared message should pass: %v", err)
 	}
+
+	priv := localPrivatePaths("/srv/repos", "/var/lib/intern-state", "/run/user/1000/intern.sock")
+	for _, want := range []string{"/srv/repos", "/var/lib/intern-state", "/run/user/1000/intern.sock"} {
+		if err := checkOutboundContent("shared", "leaked "+want, nil, priv, ""); err == nil {
+			t.Errorf("expected private path %q blocked in shared scope", want)
+		}
+	}
 }
 
 func TestNormalizeReaction(t *testing.T) {

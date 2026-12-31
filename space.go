@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode/utf8"
 )
@@ -20,6 +21,7 @@ const (
 	SpaceBriefMaxBytes  = 1024
 	SpaceFileDefaultMax = 64 * 1024
 	SpaceFileHardMax    = 256 * 1024
+	SpaceFileMaxOnDisk  = 8 * 1024 * 1024
 )
 
 type SpaceInfo struct {
@@ -37,15 +39,32 @@ type SpaceFileEntry struct {
 }
 
 type SpaceManager struct {
-	stateDir string
-	reposDir string
+	stateDir   string
+	reposDir   string
+	memLocksMu sync.Mutex
+	memLocks   map[string]*sync.Mutex
 }
 
 func newSpaceManager(stateDir, reposDir string) *SpaceManager {
 	return &SpaceManager{
 		stateDir: stateDir,
 		reposDir: reposDir,
+		memLocks: map[string]*sync.Mutex{},
 	}
+}
+
+func (sm *SpaceManager) memoryLock(spaceID string) *sync.Mutex {
+	sm.memLocksMu.Lock()
+	defer sm.memLocksMu.Unlock()
+	if sm.memLocks == nil {
+		sm.memLocks = map[string]*sync.Mutex{}
+	}
+	mu, ok := sm.memLocks[spaceID]
+	if !ok {
+		mu = &sync.Mutex{}
+		sm.memLocks[spaceID] = mu
+	}
+	return mu
 }
 
 // SpaceIDForChannel returns a deterministic, filesystem-safe Space ID derived from channel ID.
@@ -226,10 +245,54 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:cut]
 }
 
+// sliceUTF8Page returns a UTF-8 rune-safe slice of raw starting at byte offset with at most limit bytes.
+func sliceUTF8Page(raw []byte, offset, limit int) (content string, totalBytes int, truncated bool) {
+	totalBytes = len(raw)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= totalBytes {
+		return "", totalBytes, false
+	}
+	// Advance offset forward to the next rune boundary if it landed mid-character.
+	for offset < totalBytes && !utf8.RuneStart(raw[offset]) {
+		offset++
+	}
+	if offset >= totalBytes {
+		return "", totalBytes, false
+	}
+	if limit <= 0 {
+		limit = SpaceFileDefaultMax
+	}
+	if limit > SpaceFileHardMax {
+		limit = SpaceFileHardMax
+	}
+	end := offset + limit
+	if end > totalBytes {
+		end = totalBytes
+	} else if end < totalBytes {
+		// Step end backward to a rune boundary so we never split a multi-byte character.
+		for end > offset && !utf8.RuneStart(raw[end]) {
+			end--
+		}
+		if end == offset {
+			// Limit was smaller than a single multi-byte rune; include one complete rune.
+			_, sz := utf8.DecodeRune(raw[offset:])
+			end = min(offset+sz, totalBytes)
+		}
+		truncated = end < totalBytes
+	}
+	return string(raw[offset:end]), totalBytes, truncated
+}
+
 // ReadMemory reads MEMORY.md with optional offset/limit pagination.
 func (sm *SpaceManager) ReadMemory(spaceID string, offset, limit int) (content string, totalBytes int, truncated bool, warning string, err error) {
+	mu := sm.memoryLock(spaceID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	p := sm.MemoryPath(spaceID)
-	raw, err := readNoFollow(p)
+	raw, err := readNoFollow(p, MemoryHardCapBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", 0, false, "", nil
@@ -241,23 +304,8 @@ func (sm *SpaceManager) ReadMemory(spaceID string, offset, limit int) (content s
 		warning = fmt.Sprintf("MEMORY.md is %d bytes (soft limit %d bytes, hard cap %d bytes); trim stale notes soon.",
 			totalBytes, MemorySoftWarnBytes, MemoryHardCapBytes)
 	}
-	if offset < 0 {
-		offset = 0
-	}
-	if offset >= totalBytes {
-		return "", totalBytes, false, warning, nil
-	}
-	if limit <= 0 || limit > SpaceFileHardMax {
-		limit = SpaceFileDefaultMax
-	}
-	end := offset + limit
-	if end > totalBytes {
-		end = totalBytes
-	} else if end < totalBytes {
-		truncated = true
-	}
-	slice := raw[offset:end]
-	return string(slice), totalBytes, truncated, warning, nil
+	content, totalBytes, truncated = sliceUTF8Page(raw, offset, limit)
+	return content, totalBytes, truncated, warning, nil
 }
 
 // WriteMemory writes or appends to MEMORY.md enforcing the 256 KB hard cap and 24 KB soft warning.
@@ -272,13 +320,17 @@ func (sm *SpaceManager) WriteMemory(spaceID, content, mode string) (totalBytes i
 	if mode != "replace" && mode != "append" {
 		return 0, "", fmt.Errorf("invalid mode %q: use \"replace\" or \"append\"", mode)
 	}
+	mu := sm.memoryLock(spaceID)
+	mu.Lock()
+	defer mu.Unlock()
+
 	if err := os.MkdirAll(sm.SpaceDir(spaceID), 0o700); err != nil {
 		return 0, "", err
 	}
 	p := sm.MemoryPath(spaceID)
 	var finalBytes []byte
 	if mode == "append" {
-		existing, rerr := readNoFollow(p)
+		existing, rerr := readNoFollow(p, MemoryHardCapBytes)
 		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			return 0, "", rerr
 		}
@@ -418,33 +470,15 @@ func (sm *SpaceManager) ReadSpaceFile(spaceID, rel string, offset, limit int) (c
 	if err != nil {
 		return "", 0, false, err
 	}
-	raw, err := readNoFollow(full)
+	raw, err := readNoFollow(full, SpaceFileMaxOnDisk)
 	if err != nil {
 		return "", 0, false, err
 	}
 	if !utf8.Valid(raw) {
 		return "", 0, false, fmt.Errorf("file %q is not valid UTF-8 text", rel)
 	}
-	totalBytes = len(raw)
-	if offset < 0 {
-		offset = 0
-	}
-	if offset >= totalBytes {
-		return "", totalBytes, false, nil
-	}
-	if limit <= 0 {
-		limit = SpaceFileDefaultMax
-	}
-	if limit > SpaceFileHardMax {
-		limit = SpaceFileHardMax
-	}
-	end := offset + limit
-	if end > totalBytes {
-		end = totalBytes
-	} else if end < totalBytes {
-		truncated = true
-	}
-	return string(raw[offset:end]), totalBytes, truncated, nil
+	content, totalBytes, truncated = sliceUTF8Page(raw, offset, limit)
+	return content, totalBytes, truncated, nil
 }
 
 func (sm *SpaceManager) WriteSpaceFile(spaceID, rel, content string) (string, int, error) {
@@ -472,7 +506,7 @@ func (sm *SpaceManager) WriteSpaceFile(spaceID, rel, content string) (string, in
 	return normRel, len(content), nil
 }
 
-func readNoFollow(path string) ([]byte, error) {
+func readNoFollow(path string, maxBytes int64) ([]byte, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
@@ -485,7 +519,17 @@ func readNoFollow(path string) ([]byte, error) {
 	if !st.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	return io.ReadAll(f)
+	if maxBytes <= 0 {
+		maxBytes = SpaceFileMaxOnDisk
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("file %s exceeds maximum readable size of %d bytes", filepath.Base(path), maxBytes)
+	}
+	return data, nil
 }
 
 func atomicWriteFile(path string, data []byte, perm os.FileMode) error {

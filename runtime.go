@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -23,16 +22,20 @@ type spaceTurn struct {
 	replied            bool
 	reacted            bool
 	dispatchedWork     bool
+	didHousekeeping    bool
 	workThreadStarted  bool
 	deniedTool         string
 	posted             map[string]IrvcMessage
 }
 
-func (t *spaceTurn) markReplied(startedWork bool) {
+func (t *spaceTurn) markReplied(startedWork bool, threadRootID int64) {
 	t.mu.Lock()
 	t.replied = true
 	if startedWork {
 		t.workThreadStarted = true
+		if threadRootID > 0 {
+			t.originThreadRootID = threadRootID
+		}
 	}
 	t.mu.Unlock()
 }
@@ -46,6 +49,12 @@ func (t *spaceTurn) markReacted() {
 func (t *spaceTurn) markDispatchedWork() {
 	t.mu.Lock()
 	t.dispatchedWork = true
+	t.mu.Unlock()
+}
+
+func (t *spaceTurn) markHousekeeping() {
+	t.mu.Lock()
+	t.didHousekeeping = true
 	t.mu.Unlock()
 }
 
@@ -67,6 +76,12 @@ func (t *spaceTurn) didDispatchWork() bool {
 	return t.dispatchedWork
 }
 
+func (t *spaceTurn) hasHousekeeping() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.didHousekeeping
+}
+
 func (t *spaceTurn) alreadyPosted(key string) (IrvcMessage, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -81,6 +96,12 @@ func (t *spaceTurn) notePosted(key string, msg IrvcMessage) {
 		t.posted = map[string]IrvcMessage{}
 	}
 	t.posted[key] = msg
+}
+
+func (t *spaceTurn) originSnapshot() (channelID, threadRootID, messageID int64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.originChannelID, t.originThreadRootID, t.originMessageID
 }
 
 func (t *spaceTurn) snapshotAnchor() (ev QueueEvent, hasPrimary bool, workStarted bool) {
@@ -106,6 +127,7 @@ func (t *spaceTurn) snapshotAnchor() (ev QueueEvent, hasPrimary bool, workStarte
 type workerTurn struct {
 	mu              sync.Mutex
 	worker          WorkerRecord
+	cancel          context.CancelFunc
 	pendingQuestion *PendingQuestion
 	stopped         bool
 }
@@ -125,7 +147,11 @@ func (wt *workerTurn) getPendingQuestion() *PendingQuestion {
 func (wt *workerTurn) markStopped() {
 	wt.mu.Lock()
 	wt.stopped = true
+	cancel := wt.cancel
 	wt.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (wt *workerTurn) isStopped() bool {
@@ -143,10 +169,14 @@ type Runtime struct {
 	exePath    string
 	runCtx     context.Context
 	wg         sync.WaitGroup
+	startMu    sync.Mutex
 
 	mu                sync.Mutex
+	closed            bool
 	spaceProcs        map[string]*acpAgentProc
 	workerProcs       map[string]*acpAgentProc
+	evictingSpaces    map[string]chan struct{}
+	evictingWorkers   map[string]chan struct{}
 	spaceRunning      map[string]bool
 	spaceWake         map[string]bool
 	workerRunning     map[string]bool
@@ -166,6 +196,8 @@ func newRuntime(d *Daemon, store *Store, spaces *SpaceManager, habitats *Habitat
 		exePath:           resolveSelfExecutable(),
 		spaceProcs:        map[string]*acpAgentProc{},
 		workerProcs:       map[string]*acpAgentProc{},
+		evictingSpaces:    map[string]chan struct{}{},
+		evictingWorkers:   map[string]chan struct{}{},
 		spaceRunning:      map[string]bool{},
 		spaceWake:         map[string]bool{},
 		workerRunning:     map[string]bool{},
@@ -193,8 +225,14 @@ func (rt *Runtime) Start(ctx context.Context) error {
 }
 
 func (rt *Runtime) Close() {
-	// Cancel all active turns first so ACP processes stop promptly.
+	// Mark closed first so no new actors or ACP subprocesses can be registered during shutdown.
 	rt.mu.Lock()
+	rt.closed = true
+	for _, wt := range rt.activeWorkerTurns {
+		if wt.cancel != nil {
+			wt.cancel()
+		}
+	}
 	for _, p := range rt.spaceProcs {
 		p.CancelActive()
 	}
@@ -214,18 +252,27 @@ func (rt *Runtime) Close() {
 	}
 
 	rt.mu.Lock()
-	sProcs := rt.spaceProcs
-	wProcs := rt.workerProcs
+	var procs []*acpAgentProc
+	for _, p := range rt.spaceProcs {
+		procs = append(procs, p)
+	}
+	for _, p := range rt.workerProcs {
+		procs = append(procs, p)
+	}
 	rt.spaceProcs = map[string]*acpAgentProc{}
 	rt.workerProcs = map[string]*acpAgentProc{}
 	rt.mu.Unlock()
 
-	for _, p := range sProcs {
-		p.Close()
+	// Shut down all ACP subprocesses in parallel so shutdown latency does not multiply by proc count.
+	var closeWG sync.WaitGroup
+	for _, p := range procs {
+		proc := p
+		closeWG.Go(func() {
+			rt.daemon.revokeMCPToken(proc.mcpToken)
+			proc.Close()
+		})
 	}
-	for _, p := range wProcs {
-		p.Close()
-	}
+	closeWG.Wait()
 }
 
 func (rt *Runtime) EnsureSpace(ch IrvcChannel) (SpaceRecord, error) {
@@ -292,6 +339,10 @@ func (rt *Runtime) notifySpace(spaceID string) {
 		return
 	}
 	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		return
+	}
 	if rt.spaceRunning[spaceID] {
 		rt.spaceWake[spaceID] = true
 		rt.mu.Unlock()
@@ -311,6 +362,10 @@ func (rt *Runtime) notifyWorker(workerID string) {
 		return
 	}
 	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		return
+	}
 	if rt.workerRunning[workerID] {
 		rt.workerWake[workerID] = true
 		rt.mu.Unlock()
@@ -325,50 +380,86 @@ func (rt *Runtime) notifyWorker(workerID string) {
 	})
 }
 
-func (rt *Runtime) spaceProcFor(spaceID string) *acpAgentProc {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if p, ok := rt.spaceProcs[spaceID]; ok {
-		return p
+func (rt *Runtime) spaceProcFor(ctx context.Context, spaceID string) (*acpAgentProc, error) {
+	for {
+		rt.mu.Lock()
+		if rt.closed {
+			rt.mu.Unlock()
+			return nil, errors.New("runtime is shutting down")
+		}
+		if waitCh, evicting := rt.evictingSpaces[spaceID]; evicting {
+			rt.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if p, ok := rt.spaceProcs[spaceID]; ok {
+			rt.mu.Unlock()
+			return p, nil
+		}
+		spaceDir := rt.spaces.SpaceDir(spaceID)
+		tok := rt.daemon.issueMCPToken(MCPRoleCoordinator, spaceID, "")
+		p := newACPAgentProc(
+			MCPRoleCoordinator,
+			"space:"+spaceID,
+			spaceID,
+			"",
+			spaceDir,
+			spaceDir,
+			rt.configPath,
+			rt.exePath,
+			tok,
+			rt.daemon.cfg,
+			rt.daemon.logger,
+		)
+		rt.spaceProcs[spaceID] = p
+		rt.mu.Unlock()
+		return p, nil
 	}
-	spaceDir := rt.spaces.SpaceDir(spaceID)
-	p := newACPAgentProc(
-		MCPRoleCoordinator,
-		"space:"+spaceID,
-		spaceID,
-		"",
-		spaceDir,
-		spaceDir,
-		rt.configPath,
-		rt.exePath,
-		rt.daemon.cfg,
-		rt.daemon.logger,
-	)
-	rt.spaceProcs[spaceID] = p
-	return p
 }
 
-func (rt *Runtime) workerProcFor(w WorkerRecord) *acpAgentProc {
-	rt.mu.Lock()
-	defer rt.mu.Unlock()
-	if p, ok := rt.workerProcs[w.ID]; ok {
-		return p
+func (rt *Runtime) workerProcFor(ctx context.Context, w WorkerRecord) (*acpAgentProc, error) {
+	for {
+		rt.mu.Lock()
+		if rt.closed {
+			rt.mu.Unlock()
+			return nil, errors.New("runtime is shutting down")
+		}
+		if waitCh, evicting := rt.evictingWorkers[w.ID]; evicting {
+			rt.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if p, ok := rt.workerProcs[w.ID]; ok {
+			rt.mu.Unlock()
+			return p, nil
+		}
+		spaceDir := rt.spaces.SpaceDir(w.SpaceID)
+		tok := rt.daemon.issueMCPToken(MCPRoleWorker, w.SpaceID, w.ID)
+		p := newACPAgentProc(
+			MCPRoleWorker,
+			"worker:"+w.ID,
+			w.SpaceID,
+			w.ID,
+			w.WorktreePath,
+			spaceDir,
+			rt.configPath,
+			rt.exePath,
+			tok,
+			rt.daemon.cfg,
+			rt.daemon.logger,
+		)
+		rt.workerProcs[w.ID] = p
+		rt.mu.Unlock()
+		return p, nil
 	}
-	spaceDir := rt.spaces.SpaceDir(w.SpaceID)
-	p := newACPAgentProc(
-		MCPRoleWorker,
-		"worker:"+w.ID,
-		w.SpaceID,
-		w.ID,
-		w.WorktreePath,
-		spaceDir,
-		rt.configPath,
-		rt.exePath,
-		rt.daemon.cfg,
-		rt.daemon.logger,
-	)
-	rt.workerProcs[w.ID] = p
-	return p
 }
 
 func (rt *Runtime) activeSpaceTurn(spaceID, turnID string) (*spaceTurn, error) {
@@ -417,7 +508,7 @@ func (rt *Runtime) runSpaceActor(ctx context.Context, spaceID string) {
 		}
 		if len(batch) == 0 {
 			rt.mu.Lock()
-			if rt.spaceWake[spaceID] {
+			if rt.spaceWake[spaceID] && !rt.closed {
 				rt.spaceWake[spaceID] = false
 				rt.mu.Unlock()
 				continue
@@ -441,24 +532,35 @@ func (rt *Runtime) finishSpaceActor(spaceID string) {
 	rt.mu.Unlock()
 }
 
+func (rt *Runtime) activeWorkerCount(spaceID string) int {
+	activeWorkers, _ := rt.store.CountActiveWorkers(spaceID)
+	if ws, werr := rt.store.GetWaitState(spaceID); werr == nil && len(ws.WaitingWorkers) > activeWorkers {
+		activeWorkers = len(ws.WaitingWorkers)
+	}
+	return activeWorkers
+}
+
 func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch []InboxItem) {
+	var inboxIDs []int64
+	for _, item := range batch {
+		inboxIDs = append(inboxIDs, item.ID)
+	}
 	sp, err := rt.store.GetSpace(spaceID)
 	if err != nil {
-		rt.daemon.logger.Printf("space %s load error: %v", spaceID, err)
+		rt.daemon.logger.Printf("space %s load error: %v (requeuing inbox)", spaceID, err)
+		_ = rt.store.RequeueInbox(inboxIDs)
 		return
 	}
 	if err := rt.refreshSpaceFiles(&sp); err != nil {
 		rt.daemon.logger.Printf("space %s refresh files warning: %v", spaceID, err)
 	}
 
-	var inboxIDs []int64
 	var irvcEvents []QueueEvent
 	var waitOvers []WaitOverPayload
 	var workerDones []WorkerDonePayload
 	var systemNotes []SystemNotePayload
 
 	for _, item := range batch {
-		inboxIDs = append(inboxIDs, item.ID)
 		switch item.Kind {
 		case InboxKindIRVCMessage:
 			var ev QueueEvent
@@ -532,7 +634,13 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		rt.mu.Unlock()
 	}()
 
-	proc := rt.spaceProcFor(sp.SpaceID)
+	proc, err := rt.spaceProcFor(ctx, sp.SpaceID)
+	if err != nil {
+		if ctx.Err() == nil {
+			_ = rt.store.RequeueInbox(inboxIDs)
+		}
+		return
+	}
 	sessionID, fresh, needsPlainInstructions, err := proc.AcquireSession(ctx, sp.SessionID)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -540,7 +648,7 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		}
 		rt.daemon.logger.Printf("space %s session error: %v", sp.SpaceID, err)
 		_ = rt.store.MarkInboxHeard(inboxIDs)
-		if len(irvcEvents) > 0 {
+		if len(irvcEvents) > 0 || (rt.activeWorkerCount(sp.SpaceID) == 0 && !turn.hasResponded() && turn.originMessageID > 0) {
 			if nerr := rt.daemon.postSpaceFailureNotice(turn, err); nerr != nil {
 				rt.daemon.logger.Printf("failure notice not posted (%s): %v", sp.SpaceID, nerr)
 			}
@@ -563,17 +671,16 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 	if err != nil {
 		rt.daemon.logger.Printf("space %s turn failed: %v", sp.SpaceID, err)
 		if !proc.Alive() {
-			// Subprocess crashed unexpectedly mid-turn: drop the dead proc and clear
-			// the crashed session ID so the next turn recovers immediately with a fresh session.
 			rt.mu.Lock()
 			if rt.spaceProcs[sp.SpaceID] == proc {
 				delete(rt.spaceProcs, sp.SpaceID)
 			}
 			rt.mu.Unlock()
-			_ = rt.store.SetSpaceSession(sp.SpaceID, "", 0)
+			rt.daemon.revokeMCPToken(proc.mcpToken)
+			_ = rt.store.ClearSpaceSessionIfMatch(sp.SpaceID, sessionID)
 		}
 		_ = rt.store.MarkInboxHeard(inboxIDs)
-		if len(irvcEvents) > 0 || (!turn.hasResponded() && turn.originMessageID > 0) {
+		if len(irvcEvents) > 0 || (rt.activeWorkerCount(sp.SpaceID) == 0 && !turn.hasResponded() && turn.originMessageID > 0) {
 			if nerr := rt.daemon.postSpaceFailureNotice(turn, err); nerr != nil {
 				rt.daemon.logger.Printf("failure notice not posted (%s): %v", sp.SpaceID, nerr)
 			}
@@ -581,15 +688,12 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		return
 	}
 
-	activeWorkers, _ := rt.store.CountActiveWorkers(sp.SpaceID)
-	if ws, werr := rt.store.GetWaitState(sp.SpaceID); werr == nil && len(ws.WaitingWorkers) > activeWorkers {
-		activeWorkers = len(ws.WaitingWorkers)
-	}
-
+	activeWorkers := rt.activeWorkerCount(sp.SpaceID)
 	action := ShouldFallbackReply(FallbackInput{
 		HasUserEvent:        len(irvcEvents) > 0,
 		HasRepliedOrReacted: turn.hasResponded(),
 		DispatchedWork:      turn.didDispatchWork(),
+		DidHousekeeping:     turn.hasHousekeeping(),
 		ActiveWorkers:       activeWorkers,
 		AssistantText:       assistantText,
 		StopReason:          stopReason,
@@ -810,7 +914,7 @@ func (rt *Runtime) runWorkerActor(ctx context.Context, workerID string) {
 		}
 		if len(batch) == 0 {
 			rt.mu.Lock()
-			if rt.workerWake[workerID] {
+			if rt.workerWake[workerID] && !rt.closed {
 				rt.workerWake[workerID] = false
 				rt.mu.Unlock()
 				continue
@@ -835,32 +939,68 @@ func (rt *Runtime) finishWorkerActor(workerID string) {
 }
 
 func (rt *Runtime) executeWorkerTurn(ctx context.Context, workerID string, batch []InboxItem) {
+	var inboxIDs []int64
+	for _, it := range batch {
+		inboxIDs = append(inboxIDs, it.ID)
+	}
 	w, err := rt.store.GetWorker(workerID)
-	if err != nil || w.State == WorkerStateArchived {
-		var ids []int64
-		for _, it := range batch {
-			ids = append(ids, it.ID)
-		}
-		_ = rt.store.MarkInboxHeard(ids)
+	if err != nil {
+		rt.daemon.logger.Printf("worker %s load error: %v (requeuing inbox)", workerID, err)
+		_ = rt.store.RequeueInbox(inboxIDs)
+		return
+	}
+	if w.State == WorkerStateArchived {
+		_ = rt.store.MarkInboxHeard(inboxIDs)
 		return
 	}
 	_ = rt.store.SetWorkerState(w.ID, WorkerStateRunning)
 
 	sp, err := rt.store.GetSpace(w.SpaceID)
 	if err != nil {
-		rt.daemon.logger.Printf("worker %s missing space %s: %v", w.ID, w.SpaceID, err)
+		rt.daemon.logger.Printf("worker %s missing space %s: %v (requeuing inbox)", w.ID, w.SpaceID, err)
+		_ = rt.store.RequeueInbox(inboxIDs)
 		return
 	}
 
-	var inboxIDs []int64
-	for _, it := range batch {
-		inboxIDs = append(inboxIDs, it.ID)
-	}
+	// Register cancellable workerTurn BEFORE AcquireSession so StopWorker cancels session setup immediately.
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	defer turnCancel()
+	wturn := &workerTurn{worker: w, cancel: turnCancel}
+	rt.mu.Lock()
+	rt.activeWorkerTurns[w.ID] = wturn
+	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		delete(rt.activeWorkerTurns, w.ID)
+		rt.mu.Unlock()
+	}()
 
-	proc := rt.workerProcFor(w)
-	sessionID, fresh, needsPlainInstructions, err := proc.AcquireSession(ctx, w.SessionID)
+	proc, err := rt.workerProcFor(turnCtx, w)
 	if err != nil {
 		if ctx.Err() != nil {
+			return
+		}
+		if wturn.isStopped() {
+			woke, spaceID, cerr := rt.store.CompleteWorkerTurn(w.ID, inboxIDs, WorkerStateStopped, "", "Stopped by Space coordinator.", "", nil)
+			if cerr == nil && woke {
+				rt.notifySpace(spaceID)
+			}
+			return
+		}
+		_ = rt.store.RequeueInbox(inboxIDs)
+		return
+	}
+
+	sessionID, fresh, needsPlainInstructions, err := proc.AcquireSession(turnCtx, w.SessionID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if wturn.isStopped() {
+			woke, spaceID, cerr := rt.store.CompleteWorkerTurn(w.ID, inboxIDs, WorkerStateStopped, "", "Stopped by Space coordinator.", "", nil)
+			if cerr == nil && woke {
+				rt.notifySpace(spaceID)
+			}
 			return
 		}
 		rt.daemon.logger.Printf("worker %s session error: %v", w.ID, err)
@@ -872,18 +1012,8 @@ func (rt *Runtime) executeWorkerTurn(ctx context.Context, workerID string, batch
 	}
 	_ = rt.store.SetWorkerSession(w.ID, sessionID, time.Now().Unix())
 
-	wturn := &workerTurn{worker: w}
-	rt.mu.Lock()
-	rt.activeWorkerTurns[w.ID] = wturn
-	rt.mu.Unlock()
-	defer func() {
-		rt.mu.Lock()
-		delete(rt.activeWorkerTurns, w.ID)
-		rt.mu.Unlock()
-	}()
-
 	promptText := rt.buildWorkerPrompt(sp, w, batch, fresh, needsPlainInstructions)
-	_, assistantText, deniedTool, err := proc.Prompt(ctx, promptText)
+	_, assistantText, deniedTool, err := proc.Prompt(turnCtx, promptText)
 	if ctx.Err() != nil {
 		return
 	}
@@ -910,6 +1040,8 @@ func (rt *Runtime) executeWorkerTurn(ctx context.Context, workerID string, batch
 				delete(rt.workerProcs, w.ID)
 			}
 			rt.mu.Unlock()
+			rt.daemon.revokeMCPToken(proc.mcpToken)
+			_ = rt.store.ClearWorkerSessionIfMatch(w.ID, sessionID)
 			sessionID = ""
 		}
 	case deniedTool != "" && assistantText == "":
@@ -924,7 +1056,9 @@ func (rt *Runtime) executeWorkerTurn(ctx context.Context, workerID string, batch
 		}
 	}
 
-	_ = rt.store.SetWorkerSession(w.ID, sessionID, time.Now().Unix())
+	if sessionID != "" {
+		_ = rt.store.SetWorkerSession(w.ID, sessionID, time.Now().Unix())
+	}
 	woke, spaceID, cerr := rt.store.CompleteWorkerTurn(w.ID, inboxIDs, nextState, assistantText, summary, errMsg, pq)
 	if cerr != nil {
 		rt.daemon.logger.Printf("worker %s complete error: %v", w.ID, cerr)
@@ -994,6 +1128,10 @@ func (rt *Runtime) StartWorker(spaceID string, turn *spaceTurn, title, prompt, p
 	if prompt == "" {
 		return WorkerRecord{}, errors.New("prompt is required")
 	}
+
+	rt.startMu.Lock()
+	defer rt.startMu.Unlock()
+
 	active, err := rt.store.CountActiveWorkers(spaceID)
 	if err != nil {
 		return WorkerRecord{}, err
@@ -1016,9 +1154,16 @@ func (rt *Runtime) StartWorker(spaceID string, turn *spaceTurn, title, prompt, p
 		}
 	}
 
+	rollbackHabitat := func() {
+		_ = rt.habitats.CleanupHabitat(project, habitatPath)
+		if project != "" && branch != "" {
+			rt.habitats.DeleteBranch(project, branch)
+		}
+	}
+
 	copied, err := rt.habitats.CopySpaceFilesToWorker(spaceID, habitatPath, files)
 	if err != nil {
-		_ = rt.habitats.CleanupHabitat(project, habitatPath)
+		rollbackHabitat()
 		return WorkerRecord{}, err
 	}
 
@@ -1032,14 +1177,12 @@ func (rt *Runtime) StartWorker(spaceID string, turn *spaceTurn, title, prompt, p
 		State:        WorkerStateRunning,
 	}
 	if turn != nil {
-		rec.OriginChannelID = turn.originChannelID
-		rec.OriginThreadRootID = turn.originThreadRootID
-		rec.OriginMessageID = turn.originMessageID
+		rec.OriginChannelID, rec.OriginThreadRootID, rec.OriginMessageID = turn.originSnapshot()
 	}
 
-	created, _, err := rt.store.CreateWorkerAndEnroll(rec, prompt, copied)
+	created, _, err := rt.store.CreateWorkerAndEnroll(rec, prompt, copied, rt.daemon.cfg.MaxConcurrentWorkers)
 	if err != nil {
-		_ = rt.habitats.CleanupHabitat(project, habitatPath)
+		rollbackHabitat()
 		return WorkerRecord{}, err
 	}
 	if turn != nil {
@@ -1060,6 +1203,13 @@ func (rt *Runtime) SendWorker(spaceID string, turn *spaceTurn, workerID, message
 	}
 	if w.SpaceID != spaceID {
 		return WorkerRecord{}, fmt.Errorf("worker %q does not belong to this Space", workerID)
+	}
+	if w.State == WorkerStateWaitingAnswer {
+		qid := ""
+		if w.PendingQuestion != nil {
+			qid = w.PendingQuestion.ID
+		}
+		return WorkerRecord{}, fmt.Errorf("worker %s is waiting for an answer to question %q; call worker_answer instead of worker_send", workerID, qid)
 	}
 	copied, err := rt.habitats.CopySpaceFilesToWorker(spaceID, w.WorktreePath, files)
 	if err != nil {
@@ -1099,7 +1249,7 @@ func (rt *Runtime) AnswerWorker(spaceID string, turn *spaceTurn, workerID, quest
 	return updated, nil
 }
 
-func (rt *Runtime) StopWorker(spaceID string, turn *spaceTurn, workerID string) (WorkerRecord, error) {
+func (rt *Runtime) StopWorker(spaceID string, workerID string) (WorkerRecord, error) {
 	w, err := rt.store.GetWorker(workerID)
 	if err != nil {
 		return WorkerRecord{}, fmt.Errorf("worker %q not found", workerID)
@@ -1114,20 +1264,25 @@ func (rt *Runtime) StopWorker(spaceID string, turn *spaceTurn, workerID string) 
 
 	if wt != nil {
 		wt.markStopped()
+		if proc != nil {
+			proc.CancelActive()
+		}
+		return rt.store.GetWorker(workerID)
 	}
-	if proc != nil {
-		proc.CancelActive()
+
+	// No active in-memory turn: atomically mark stopped, increment seq, clear pending question,
+	// withdraw waiting inbox items, and reconcile automatic_wait so enrolled siblings never wedge.
+	updated, wokeSpace, err := rt.store.StopIdleOrWaitingWorker(workerID)
+	if err != nil {
+		return WorkerRecord{}, err
 	}
-	if wt == nil && w.State.IsActive() {
-		_ = rt.store.SetWorkerState(workerID, WorkerStateStopped)
+	if wokeSpace {
+		rt.notifySpace(spaceID)
 	}
-	if turn != nil {
-		turn.markDispatchedWork()
-	}
-	return rt.store.GetWorker(workerID)
+	return updated, nil
 }
 
-func (rt *Runtime) ArchiveWorker(spaceID, workerID string) (WorkerRecord, error) {
+func (rt *Runtime) ArchiveWorker(spaceID string, turn *spaceTurn, workerID string) (WorkerRecord, error) {
 	w, err := rt.store.GetWorker(workerID)
 	if err != nil {
 		return WorkerRecord{}, fmt.Errorf("worker %q not found", workerID)
@@ -1135,7 +1290,7 @@ func (rt *Runtime) ArchiveWorker(spaceID, workerID string) (WorkerRecord, error)
 	if w.SpaceID != spaceID {
 		return WorkerRecord{}, fmt.Errorf("worker %q does not belong to this Space", workerID)
 	}
-	archived, err := rt.store.ArchiveWorker(workerID)
+	archived, wokeSpace, err := rt.store.ArchiveWorker(workerID)
 	if err != nil {
 		return WorkerRecord{}, err
 	}
@@ -1143,13 +1298,22 @@ func (rt *Runtime) ArchiveWorker(spaceID, workerID string) (WorkerRecord, error)
 	rt.mu.Lock()
 	proc := rt.workerProcs[workerID]
 	delete(rt.workerProcs, workerID)
+	delete(rt.workerRunning, workerID)
+	delete(rt.workerWake, workerID)
 	rt.mu.Unlock()
 	if proc != nil {
+		rt.daemon.revokeMCPToken(proc.mcpToken)
 		proc.Close()
 	}
 
 	if err := rt.habitats.CleanupHabitat(archived.Project, archived.WorktreePath); err != nil {
 		rt.daemon.logger.Printf("worker %s habitat cleanup warning: %v", workerID, err)
+	}
+	if turn != nil {
+		turn.markHousekeeping()
+	}
+	if wokeSpace {
+		rt.notifySpace(spaceID)
 	}
 	return archived, nil
 }
@@ -1178,74 +1342,66 @@ func (rt *Runtime) evictIdle(ctx context.Context) {
 	ttl := time.Duration(rt.daemon.cfg.SessionIdleTTLSec) * time.Second
 	cutoff := time.Now().Add(-ttl)
 
-	var idleSpaces []struct {
-		id   string
-		proc *acpAgentProc
+	type evictEntry struct {
+		id        string
+		proc      *acpAgentProc
+		sessionID string
+		doneCh    chan struct{}
 	}
-	var idleWorkers []struct {
-		id   string
-		proc *acpAgentProc
-	}
+	var idleSpaces []evictEntry
+	var idleWorkers []evictEntry
 
 	rt.mu.Lock()
 	for id, p := range rt.spaceProcs {
 		if !rt.spaceRunning[id] && !p.IsBusy() && p.LastUsed().Before(cutoff) {
-			idleSpaces = append(idleSpaces, struct {
-				id   string
-				proc *acpAgentProc
-			}{id, p})
+			ch := make(chan struct{})
+			rt.evictingSpaces[id] = ch
 			delete(rt.spaceProcs, id)
+			idleSpaces = append(idleSpaces, evictEntry{id: id, proc: p, sessionID: p.SessionID(), doneCh: ch})
 		}
 	}
 	for id, p := range rt.workerProcs {
 		if !rt.workerRunning[id] && !p.IsBusy() && p.LastUsed().Before(cutoff) {
-			idleWorkers = append(idleWorkers, struct {
-				id   string
-				proc *acpAgentProc
-			}{id, p})
+			ch := make(chan struct{})
+			rt.evictingWorkers[id] = ch
 			delete(rt.workerProcs, id)
+			idleWorkers = append(idleWorkers, evictEntry{id: id, proc: p, sessionID: p.SessionID(), doneCh: ch})
 		}
 	}
 	rt.mu.Unlock()
 
 	for _, item := range idleSpaces {
 		item.proc.CloseIdle(ctx)
-		_ = rt.store.SetSpaceSession(item.id, "", 0)
+		rt.daemon.revokeMCPToken(item.proc.mcpToken)
+		_ = rt.store.ClearSpaceSessionIfMatch(item.id, item.sessionID)
+		rt.mu.Lock()
+		delete(rt.evictingSpaces, item.id)
+		close(item.doneCh)
+		rt.mu.Unlock()
 	}
 	for _, item := range idleWorkers {
 		item.proc.CloseIdle(ctx)
-		_ = rt.store.SetWorkerSession(item.id, "", 0)
+		rt.daemon.revokeMCPToken(item.proc.mcpToken)
+		_ = rt.store.ClearWorkerSessionIfMatch(item.id, item.sessionID)
+		rt.mu.Lock()
+		delete(rt.evictingWorkers, item.id)
+		close(item.doneCh)
+		rt.mu.Unlock()
 	}
 }
 
-// resolveUploadPath resolves a relative or absolute upload path safely for a Space.
+// resolveUploadPath strictly restricts uploads to symlink-free relative files inside <space_dir>/files/.
 func (rt *Runtime) resolveUploadPath(spaceID, rawPath string) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return "", errors.New("path is required")
 	}
-	if filepath.IsAbs(p) {
-		return p, nil
+	if filepath.IsAbs(p) || strings.HasPrefix(p, "/") || strings.HasPrefix(p, `\`) {
+		return "", fmt.Errorf("upload path %q must be a relative path inside this Space's files/ directory", rawPath)
 	}
-	// Try <space_dir>/files/<p> first (symlink-safe).
-	if full, _, err := rt.spaces.ResolveSpaceFile(spaceID, p, false); err == nil {
-		return full, nil
+	full, _, err := rt.spaces.ResolveSpaceFile(spaceID, p, false)
+	if err != nil {
+		return "", fmt.Errorf("upload path %q must be a regular symlink-free file inside Space files/: %w", rawPath, err)
 	}
-	// Try <space_dir>/<p> (e.g. if relative to coordinator cwd).
-	candidate := filepath.Clean(filepath.Join(rt.spaces.SpaceDir(spaceID), p))
-	if isPathWithinDir(candidate, rt.spaces.SpaceDir(spaceID)) {
-		if st, err := os.Lstat(candidate); err == nil && st.Mode().IsRegular() {
-			return candidate, nil
-		}
-	}
-	// Fallback to <repos_dir>/<p> if repos_dir is configured.
-	if rt.daemon.cfg.ReposDir != "" {
-		repoCand := filepath.Clean(filepath.Join(rt.daemon.cfg.ReposDir, p))
-		if isPathWithinDir(repoCand, rt.daemon.cfg.ReposDir) {
-			if st, err := os.Stat(repoCand); err == nil && st.Mode().IsRegular() {
-				return repoCand, nil
-			}
-		}
-	}
-	return "", fmt.Errorf("upload file %q not found", rawPath)
+	return full, nil
 }

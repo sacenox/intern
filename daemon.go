@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +42,12 @@ type DaemonStatus struct {
 	LastError       string   `json:"lastError,omitempty"`
 }
 
+type mcpPrincipal struct {
+	Role     MCPRole
+	SpaceID  string
+	WorkerID string
+}
+
 type Daemon struct {
 	cfg        Config
 	irvc       *IrvcClient
@@ -56,6 +64,9 @@ type Daemon struct {
 	lastError  string
 	channels   map[int64]IrvcChannel
 	ws         *wsConn
+
+	tokensMu sync.RWMutex
+	tokens   map[string]mcpPrincipal
 }
 
 func runDaemon(cfg Config, configPath string) error {
@@ -82,9 +93,10 @@ func runDaemon(cfg Config, configPath string) error {
 		spaces:     spaces,
 		habitats:   habitats,
 		logger:     logger,
-		localPaths: localPrivatePaths(cfg.ReposDir),
+		localPaths: localPrivatePaths(cfg.ReposDir, cfg.StateDir, cfg.SocketPath),
 		hostname:   hostname,
 		channels:   map[int64]IrvcChannel{},
+		tokens:     map[string]mcpPrincipal{},
 	}
 	d.runtime = newRuntime(d, store, spaces, habitats, configPath)
 
@@ -126,6 +138,14 @@ func runDaemon(cfg Config, configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Populate bot identity before starting recovered Space turns so ensureReaction
+	// knows our username immediately and never double-toggles pickup reactions.
+	if me, err := d.irvc.Me(); err == nil {
+		d.mu.Lock()
+		d.self = me
+		d.mu.Unlock()
+	}
+
 	if err := d.runtime.Start(ctx); err != nil {
 		return err
 	}
@@ -144,6 +164,34 @@ func runDaemon(cfg Config, configPath string) error {
 		return err
 	}
 	return nil
+}
+
+func (d *Daemon) issueMCPToken(role MCPRole, spaceID, workerID string) string {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	tok := hex.EncodeToString(raw[:])
+	d.tokensMu.Lock()
+	if d.tokens == nil {
+		d.tokens = map[string]mcpPrincipal{}
+	}
+	d.tokens[tok] = mcpPrincipal{
+		Role:     role,
+		SpaceID:  spaceID,
+		WorkerID: workerID,
+	}
+	d.tokensMu.Unlock()
+	return tok
+}
+
+func (d *Daemon) revokeMCPToken(tok string) {
+	if tok == "" {
+		return
+	}
+	d.tokensMu.Lock()
+	delete(d.tokens, tok)
+	d.tokensMu.Unlock()
 }
 
 func listenUnix(path string) (net.Listener, error) {
@@ -507,7 +555,7 @@ func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicit
 		return IrvcMessage{}, err
 	}
 	d.recordPosted(msg)
-	turn.markReplied(target.StartedWork)
+	turn.markReplied(target.StartedWork, target.ThreadRootID)
 	turn.notePosted(dedupKey, msg)
 	return msg, nil
 }
@@ -537,21 +585,29 @@ func (d *Daemon) postSpaceFailureNotice(turn *spaceTurn, cause error) error {
 const pickupReaction = "👍"
 
 func (d *Daemon) ensureReaction(messageID int64, reaction string) (msg IrvcMessage, existed bool, err error) {
+	d.mu.RLock()
+	self := d.self.Username
+	d.mu.RUnlock()
+	if self == "" && d.irvc != nil {
+		if me, merr := d.irvc.Me(); merr == nil {
+			d.mu.Lock()
+			d.self = me
+			d.mu.Unlock()
+			self = me.Username
+		}
+	}
 	msg, err = d.irvc.ToggleReaction(messageID, reaction)
 	if err != nil {
 		return IrvcMessage{}, false, err
 	}
-	d.mu.RLock()
-	self := d.self.Username
-	d.mu.RUnlock()
-	if slices.Contains(msg.Reactions[reaction], self) {
+	if self != "" && slices.Contains(msg.Reactions[reaction], self) {
 		return msg, false, nil
 	}
 	msg, err = d.irvc.ToggleReaction(messageID, reaction)
 	return msg, true, err
 }
 
-// --- HTTP API Helpers & Auth ---
+// --- HTTP API Helpers & Bearer Token Auth ---
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -563,46 +619,87 @@ func writeErr(w http.ResponseWriter, status int, err error) {
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }
 
-func callerRole(r *http.Request) MCPRole {
-	raw := strings.ToLower(strings.TrimSpace(r.Header.Get(roleHeader)))
-	if raw == string(MCPRoleWorker) {
-		return MCPRoleWorker
+// authenticateMCPRequest validates the per-agent Bearer token, fails closed with 403 on
+// missing/invalid tokens, rejects any header mismatch against token claims, and verifies
+// worker-to-space ownership for worker principals.
+func (d *Daemon) authenticateMCPRequest(r *http.Request) (mcpPrincipal, error) {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	tok, ok := strings.CutPrefix(auth, "Bearer ")
+	tok = strings.TrimSpace(tok)
+	if !ok || tok == "" {
+		return mcpPrincipal{}, errors.New("forbidden: missing bearer token")
 	}
-	return MCPRoleCoordinator
+	d.tokensMu.RLock()
+	p, exists := d.tokens[tok]
+	d.tokensMu.RUnlock()
+	if !exists {
+		return mcpPrincipal{}, errors.New("forbidden: invalid bearer token")
+	}
+	if hdrRole := strings.ToLower(strings.TrimSpace(r.Header.Get(roleHeader))); hdrRole != "" && hdrRole != string(p.Role) {
+		return mcpPrincipal{}, errors.New("forbidden: role header does not match token")
+	}
+	if hdrSpace := strings.TrimSpace(r.Header.Get(spaceHeader)); hdrSpace != "" && hdrSpace != p.SpaceID {
+		return mcpPrincipal{}, errors.New("forbidden: space header does not match token")
+	}
+	if hdrWorker := strings.TrimSpace(r.Header.Get(workerHeader)); hdrWorker != "" && hdrWorker != p.WorkerID {
+		return mcpPrincipal{}, errors.New("forbidden: worker header does not match token")
+	}
+	if p.Role == MCPRoleWorker {
+		if p.WorkerID == "" || p.SpaceID == "" {
+			return mcpPrincipal{}, errors.New("forbidden: invalid worker principal")
+		}
+		if d.store == nil {
+			return mcpPrincipal{}, errors.New("forbidden: store unavailable")
+		}
+		w, err := d.store.GetWorker(p.WorkerID)
+		if err != nil || w.SpaceID != p.SpaceID || w.State == WorkerStateArchived {
+			return mcpPrincipal{}, errors.New("forbidden: worker does not belong to this Space or is archived")
+		}
+	}
+	return p, nil
 }
 
-func requireCoordinatorRole(r *http.Request) error {
-	if callerRole(r) != MCPRoleCoordinator {
-		return errors.New("forbidden: this endpoint is restricted to the Space coordinator")
+func (d *Daemon) requireCoordinator(r *http.Request) (mcpPrincipal, error) {
+	p, err := d.authenticateMCPRequest(r)
+	if err != nil {
+		return mcpPrincipal{}, err
 	}
-	return nil
+	if p.Role != MCPRoleCoordinator {
+		return mcpPrincipal{}, errors.New("forbidden: this endpoint is restricted to the Space coordinator")
+	}
+	return p, nil
 }
 
-func (d *Daemon) requireSpaceScope(r *http.Request) (SpaceRecord, *spaceTurn, error) {
-	spaceID := strings.TrimSpace(r.Header.Get(spaceHeader))
+func (d *Daemon) resolveSpaceFromPrincipal(p mcpPrincipal, r *http.Request) (SpaceRecord, *spaceTurn, error) {
 	turnID := strings.TrimSpace(r.Header.Get(turnHeader))
-	if turn, err := d.runtime.activeSpaceTurn(spaceID, turnID); err == nil {
-		return turn.space, turn, nil
-	} else if turnID != "" {
-		return SpaceRecord{}, nil, err
+	if p.Role == MCPRoleCoordinator {
+		if turn, err := d.runtime.activeSpaceTurn(p.SpaceID, turnID); err == nil {
+			return turn.space, turn, nil
+		} else if turnID != "" {
+			return SpaceRecord{}, nil, err
+		}
 	}
-	if spaceID == "" {
+	if p.SpaceID == "" {
 		return SpaceRecord{}, nil, errors.New("space context is required")
 	}
-	sp, err := d.store.GetSpace(spaceID)
+	sp, err := d.store.GetSpace(p.SpaceID)
 	if err != nil {
-		return SpaceRecord{}, nil, fmt.Errorf("unknown space %q", spaceID)
+		return SpaceRecord{}, nil, fmt.Errorf("unknown space %q", p.SpaceID)
 	}
 	return sp, nil, nil
 }
 
-func (d *Daemon) turnFromRequest(r *http.Request) (*spaceTurn, error) {
-	if err := requireCoordinatorRole(r); err != nil {
-		return nil, err
+func (d *Daemon) turnFromCoordinatorRequest(r *http.Request) (*spaceTurn, int, error) {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
+		return nil, http.StatusForbidden, err
 	}
-	spaceID := strings.TrimSpace(r.Header.Get(spaceHeader))
 	turnID := strings.TrimSpace(r.Header.Get(turnHeader))
-	return d.runtime.activeSpaceTurn(spaceID, turnID)
+	turn, err := d.runtime.activeSpaceTurn(p.SpaceID, turnID)
+	if err != nil {
+		return nil, http.StatusBadRequest, err
+	}
+	return turn, http.StatusOK, nil
 }
 
 // --- Existing IRVC HTTP Endpoints (Scoped to Space) ---
@@ -635,7 +732,7 @@ func (d *Daemon) handleStatus(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (d *Daemon) handleChannels(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	if _, err := d.requireCoordinator(r); err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
@@ -653,22 +750,22 @@ func (d *Daemon) handleChannels(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, allowed)
 }
 
-func (d *Daemon) resolveSpaceChannelParam(r *http.Request, explicit int64) (int64, error) {
-	turn, err := d.turnFromRequest(r)
+func (d *Daemon) resolveSpaceChannelParam(r *http.Request, explicit int64) (int64, int, error) {
+	turn, status, err := d.turnFromCoordinatorRequest(r)
 	if err != nil {
-		return 0, err
+		return 0, status, err
 	}
 	if explicit <= 0 || explicit == turn.space.ChannelID {
-		return turn.space.ChannelID, nil
+		return turn.space.ChannelID, http.StatusOK, nil
 	}
-	return 0, fmt.Errorf("channel %d does not belong to this Space (%s, channel %d)", explicit, turn.space.SpaceID, turn.space.ChannelID)
+	return 0, http.StatusForbidden, fmt.Errorf("channel %d does not belong to this Space (%s, channel %d)", explicit, turn.space.SpaceID, turn.space.ChannelID)
 }
 
 func (d *Daemon) handleHistory(w http.ResponseWriter, r *http.Request) {
 	rawCh, _ := strconv.ParseInt(r.URL.Query().Get("channel"), 10, 64)
-	chID, err := d.resolveSpaceChannelParam(r, rawCh)
+	chID, status, err := d.resolveSpaceChannelParam(r, rawCh)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeErr(w, status, err)
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
@@ -697,9 +794,9 @@ func (d *Daemon) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 func (d *Daemon) handleCatchup(w http.ResponseWriter, r *http.Request) {
 	rawCh, _ := strconv.ParseInt(r.URL.Query().Get("channel"), 10, 64)
-	chID, err := d.resolveSpaceChannelParam(r, rawCh)
+	chID, status, err := d.resolveSpaceChannelParam(r, rawCh)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeErr(w, status, err)
 		return
 	}
 	opts := catchupOpts{
@@ -735,9 +832,9 @@ func (d *Daemon) handleCatchup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleThread(w http.ResponseWriter, r *http.Request) {
-	turn, err := d.turnFromRequest(r)
+	turn, status, err := d.turnFromCoordinatorRequest(r)
 	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
+		writeErr(w, status, err)
 		return
 	}
 	ev, _, _ := turn.snapshotAnchor()
@@ -761,6 +858,11 @@ func (d *Daemon) handleThread(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
+	turn, status, err := d.turnFromCoordinatorRequest(r)
+	if err != nil {
+		writeErr(w, status, err)
+		return
+	}
 	var req struct {
 		ChannelID    int64  `json:"channelId,omitempty"`
 		Body         string `json:"body"`
@@ -770,12 +872,6 @@ func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Body) == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("body is required"))
-		return
-	}
-
-	turn, err := d.turnFromRequest(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
 	if req.ChannelID != 0 && req.ChannelID != turn.space.ChannelID {
@@ -792,6 +888,11 @@ func (d *Daemon) handleReply(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
+	turn, status, err := d.turnFromCoordinatorRequest(r)
+	if err != nil {
+		writeErr(w, status, err)
+		return
+	}
 	var req struct {
 		MessageID int64  `json:"messageId,omitempty"`
 		Reaction  string `json:"reaction"`
@@ -805,11 +906,6 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	turn, err := d.turnFromRequest(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
 	ev, _, _ := turn.snapshotAnchor()
 	msgID := req.MessageID
 	if msgID <= 0 {
@@ -818,6 +914,18 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 	if msgID <= 0 {
 		writeErr(w, http.StatusBadRequest, errors.New("message_id is required"))
 		return
+	}
+	// Verify explicit message_id belongs to this Space's channel (matching handleThread).
+	if msgID != ev.MessageID {
+		root, _, terr := d.irvc.Thread(msgID)
+		if terr != nil {
+			writeErr(w, http.StatusBadGateway, terr)
+			return
+		}
+		if root.ChannelID != turn.space.ChannelID {
+			writeErr(w, http.StatusForbidden, fmt.Errorf("message %d does not belong to this Space's channel", msgID))
+			return
+		}
 	}
 	var msg IrvcMessage
 	if msgID == ev.MessageID && reaction == pickupReaction {
@@ -834,6 +942,11 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
+	turn, status, err := d.turnFromCoordinatorRequest(r)
+	if err != nil {
+		writeErr(w, status, err)
+		return
+	}
 	var req struct {
 		ChannelID    int64  `json:"channelId,omitempty"`
 		Path         string `json:"path"`
@@ -846,23 +959,22 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("path is required"))
 		return
 	}
-
-	turn, err := d.turnFromRequest(r)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err)
-		return
-	}
 	if req.ChannelID != 0 && req.ChannelID != turn.space.ChannelID {
 		writeErr(w, http.StatusForbidden, fmt.Errorf("channel %d does not belong to this Space (%s, channel %d)",
 			req.ChannelID, turn.space.SpaceID, turn.space.ChannelID))
 		return
 	}
-	if err := d.checkContent(turn.space.ChannelID, req.Caption); err != nil {
+	resolvedPath, err := d.runtime.resolveUploadPath(turn.space.SpaceID, req.Path)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	resolvedPath, err := d.runtime.resolveUploadPath(turn.space.SpaceID, req.Path)
-	if err != nil {
+	// Pre-check caption and filename before uploading media to IRVC.
+	previewBody := fmt.Sprintf("![%s](media)", filepath.Base(resolvedPath))
+	if caption := strings.TrimSpace(req.Caption); caption != "" {
+		previewBody = caption + "\n" + previewBody
+	}
+	if err := d.checkContent(turn.space.ChannelID, previewBody); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
@@ -881,20 +993,29 @@ func (d *Daemon) handleUpload(w http.ResponseWriter, r *http.Request) {
 	if caption := strings.TrimSpace(req.Caption); caption != "" {
 		body = caption + "\n" + body
 	}
+	if err := d.checkContent(turn.space.ChannelID, body); err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
 	msg, err := d.irvc.SendMessage(target.ChannelID, body, target.ReplyToID, target.ThreadRootID)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
 	}
 	d.recordPosted(msg)
-	turn.markReplied(target.StartedWork)
+	turn.markReplied(target.StartedWork, target.ThreadRootID)
 	writeJSON(w, http.StatusOK, map[string]any{"url": mediaURL, "message": msg})
 }
 
 // --- Space Endpoints ---
 
 func (d *Daemon) handleSpaceContext(w http.ResponseWriter, r *http.Request) {
-	sp, _, err := d.requireSpaceScope(r)
+	p, err := d.authenticateMCPRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -926,7 +1047,9 @@ func (d *Daemon) handleSpaceContext(w http.ResponseWriter, r *http.Request) {
 		"memoryBytes":     memBytes,
 		"memoryTruncated": memTrunc,
 		"files":           files,
-		"repos":           DiscoverRepos(d.cfg.ReposDir),
+	}
+	if p.Role == MCPRoleCoordinator {
+		resp["repos"] = DiscoverRepos(d.cfg.ReposDir)
 	}
 	if memWarn != "" {
 		resp["memoryWarning"] = memWarn
@@ -935,11 +1058,12 @@ func (d *Daemon) handleSpaceContext(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleSpaceMemoryWrite(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, _, err := d.requireSpaceScope(r)
+	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -957,6 +1081,9 @@ func (d *Daemon) handleSpaceMemoryWrite(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if turn != nil {
+		turn.markHousekeeping()
+	}
 	resp := map[string]any{
 		"bytes": total,
 	}
@@ -967,7 +1094,12 @@ func (d *Daemon) handleSpaceMemoryWrite(w http.ResponseWriter, r *http.Request) 
 }
 
 func (d *Daemon) handleSpaceFileRead(w http.ResponseWriter, r *http.Request) {
-	sp, _, err := d.requireSpaceScope(r)
+	p, err := d.authenticateMCPRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -989,11 +1121,12 @@ func (d *Daemon) handleSpaceFileRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleSpaceFileWrite(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, _, err := d.requireSpaceScope(r)
+	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1011,6 +1144,9 @@ func (d *Daemon) handleSpaceFileWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
+	if turn != nil {
+		turn.markHousekeeping()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path":  normRel,
 		"bytes": n,
@@ -1020,11 +1156,12 @@ func (d *Daemon) handleSpaceFileWrite(w http.ResponseWriter, r *http.Request) {
 // --- Worker Delegation Endpoints ---
 
 func (d *Daemon) handleWorkerStart(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, turn, err := d.requireSpaceScope(r)
+	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1051,11 +1188,12 @@ func (d *Daemon) handleWorkerStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerSend(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, turn, err := d.requireSpaceScope(r)
+	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1081,11 +1219,12 @@ func (d *Daemon) handleWorkerSend(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerRead(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, _, err := d.requireSpaceScope(r)
+	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1116,11 +1255,12 @@ func (d *Daemon) handleWorkerRead(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerList(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, _, err := d.requireSpaceScope(r)
+	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1138,11 +1278,12 @@ func (d *Daemon) handleWorkerList(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerSearch(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, _, err := d.requireSpaceScope(r)
+	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1179,11 +1320,12 @@ func (d *Daemon) handleWorkerSearch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerAnswer(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, turn, err := d.requireSpaceScope(r)
+	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1209,11 +1351,12 @@ func (d *Daemon) handleWorkerAnswer(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerStop(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, turn, err := d.requireSpaceScope(r)
+	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1225,7 +1368,7 @@ func (d *Daemon) handleWorkerStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("worker is required"))
 		return
 	}
-	worker, err := d.runtime.StopWorker(sp.SpaceID, turn, req.Worker)
+	worker, err := d.runtime.StopWorker(sp.SpaceID, req.Worker)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1234,11 +1377,12 @@ func (d *Daemon) handleWorkerStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerArchive(w http.ResponseWriter, r *http.Request) {
-	if err := requireCoordinatorRole(r); err != nil {
+	p, err := d.requireCoordinator(r)
+	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
-	sp, _, err := d.requireSpaceScope(r)
+	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1250,7 +1394,7 @@ func (d *Daemon) handleWorkerArchive(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, errors.New("worker is required"))
 		return
 	}
-	worker, err := d.runtime.ArchiveWorker(sp.SpaceID, req.Worker)
+	worker, err := d.runtime.ArchiveWorker(sp.SpaceID, turn, req.Worker)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
@@ -1259,16 +1403,16 @@ func (d *Daemon) handleWorkerArchive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (d *Daemon) handleWorkerAsk(w http.ResponseWriter, r *http.Request) {
-	if callerRole(r) != MCPRoleWorker {
+	p, err := d.authenticateMCPRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if p.Role != MCPRoleWorker {
 		writeErr(w, http.StatusForbidden, errors.New("forbidden: worker_ask is only available to workers"))
 		return
 	}
-	workerID := strings.TrimSpace(r.Header.Get(workerHeader))
-	if workerID == "" {
-		writeErr(w, http.StatusBadRequest, errors.New("worker identity header is required"))
-		return
-	}
-	wt, err := d.runtime.activeWorkerTurn(workerID)
+	wt, err := d.runtime.activeWorkerTurn(p.WorkerID)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
