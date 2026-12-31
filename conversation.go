@@ -1,15 +1,9 @@
 package main
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
-	"sync"
 )
 
 const (
@@ -25,10 +19,10 @@ type ChannelCursor struct {
 	ActiveThreads map[int64]int64 `json:"activeThreads,omitempty"`
 }
 
-type ChannelStore struct {
-	mu      sync.Mutex
-	path    string
-	cursors map[int64]ChannelCursor
+type channelCursorStore interface {
+	GetCursor(channelID int64) ChannelCursor
+	NoteThreadActivity(channelID, threadRootID, messageID int64) error
+	MarkSeen(channelID, messageID, createdAt int64) error
 }
 
 type CatchupThread struct {
@@ -58,45 +52,6 @@ type catchupOpts struct {
 	Peek                bool
 }
 
-func openChannelStore(stateDir string) (*ChannelStore, error) {
-	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		return nil, fmt.Errorf("create state dir %s: %w", stateDir, err)
-	}
-	s := &ChannelStore{
-		path:    filepath.Join(stateDir, "channels.json"),
-		cursors: map[int64]ChannelCursor{},
-	}
-	if err := s.load(); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *ChannelStore) load() error {
-	raw, err := os.ReadFile(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		return fmt.Errorf("read %s: %w", s.path, err)
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		return nil
-	}
-	var loaded map[string]ChannelCursor
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return fmt.Errorf("parse %s: %w", s.path, err)
-	}
-	for k, v := range loaded {
-		id, err := strconv.ParseInt(k, 10, 64)
-		if err != nil || id <= 0 {
-			continue
-		}
-		s.cursors[id] = cloneCursor(v)
-	}
-	return nil
-}
-
 func cloneCursor(c ChannelCursor) ChannelCursor {
 	out := ChannelCursor{
 		LastSeenID: c.LastSeenID,
@@ -109,85 +64,6 @@ func cloneCursor(c ChannelCursor) ChannelCursor {
 		}
 	}
 	return out
-}
-
-func (s *ChannelStore) saveLocked() error {
-	serializable := make(map[string]ChannelCursor, len(s.cursors))
-	for id, cur := range s.cursors {
-		serializable[strconv.FormatInt(id, 10)] = cur
-	}
-	raw, err := json.MarshalIndent(serializable, "", "  ")
-	if err != nil {
-		return err
-	}
-	raw = append(raw, '\n')
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", tmp, err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		return fmt.Errorf("rename %s: %w", s.path, err)
-	}
-	return nil
-}
-
-func (s *ChannelStore) Get(channelID int64) ChannelCursor {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return cloneCursor(s.cursors[channelID])
-}
-
-func (s *ChannelStore) NoteThreadActivity(channelID, threadRootID, messageID int64) error {
-	if channelID <= 0 || threadRootID <= 0 || messageID <= 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur := s.cursors[channelID]
-	if messageID <= cur.LastSeenID {
-		return nil
-	}
-	if cur.ActiveThreads == nil {
-		cur.ActiveThreads = map[int64]int64{}
-	}
-	if messageID <= cur.ActiveThreads[threadRootID] {
-		return nil
-	}
-	cur.ActiveThreads[threadRootID] = messageID
-	s.cursors[channelID] = cur
-	return s.saveLocked()
-}
-
-func (s *ChannelStore) MarkSeen(channelID, messageID, createdAt int64) error {
-	if channelID <= 0 || messageID <= 0 {
-		return nil
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	cur := s.cursors[channelID]
-	changed := false
-	if messageID > cur.LastSeenID {
-		cur.LastSeenID = messageID
-		changed = true
-	}
-	if createdAt > cur.LastSeenAt {
-		cur.LastSeenAt = createdAt
-		changed = true
-	}
-	for rootID, latestID := range cur.ActiveThreads {
-		if latestID <= cur.LastSeenID {
-			delete(cur.ActiveThreads, rootID)
-			changed = true
-		}
-	}
-	if len(cur.ActiveThreads) == 0 && cur.ActiveThreads != nil {
-		cur.ActiveThreads = nil
-	}
-	if !changed {
-		return nil
-	}
-	s.cursors[channelID] = cur
-	return s.saveLocked()
 }
 
 type messageFetcher interface {
@@ -289,7 +165,7 @@ func fetchMessagesPaginated(src messageFetcher, channelID, before, sinceID int64
 }
 
 func (d *Daemon) catchUpChannel(opts catchupOpts) (CatchupResult, error) {
-	return catchUpChannelWith(d.irvc, d.channelState, d.cfg, d.channelName(opts.ChannelID), opts)
+	return catchUpChannelWith(d.irvc, d.store, d.cfg, d.channelName(opts.ChannelID), opts)
 }
 
 func (d *Daemon) channelName(channelID int64) string {
@@ -302,10 +178,10 @@ func (d *Daemon) channelName(channelID int64) string {
 	return ""
 }
 
-func catchUpChannelWith(src threadFetcher, store *ChannelStore, cfg Config, channelName string, opts catchupOpts) (CatchupResult, error) {
+func catchUpChannelWith(src threadFetcher, store channelCursorStore, cfg Config, channelName string, opts catchupOpts) (CatchupResult, error) {
 	var cur ChannelCursor
 	if store != nil {
-		cur = store.Get(opts.ChannelID)
+		cur = store.GetCursor(opts.ChannelID)
 	}
 	sinceID := cur.LastSeenID
 	sinceAt := cur.LastSeenAt

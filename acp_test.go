@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestIsInternToolRejectsLookalikes(t *testing.T) {
+func TestIsRoleMCPToolRejectsLookalikes(t *testing.T) {
 	cases := []struct {
 		call acpToolCall
 		want bool
@@ -48,8 +48,8 @@ func TestIsInternToolRejectsLookalikes(t *testing.T) {
 		{acpToolCall{}, false},
 	}
 	for _, tc := range cases {
-		if got := isInternTool(tc.call); got != tc.want {
-			t.Errorf("isInternTool(%+v) = %v, want %v", tc.call, got, tc.want)
+		if got := isRoleMCPTool(tc.call, MCPRoleCoordinator); got != tc.want {
+			t.Errorf("isRoleMCPTool(%+v) = %v, want %v", tc.call, got, tc.want)
 		}
 	}
 }
@@ -110,6 +110,7 @@ func TestConfigDefaultsToAGY(t *testing.T) {
 	t.Setenv("INTERN_ACP_MODE", "")
 	t.Setenv("INTERN_ACP_MODEL", "")
 	t.Setenv("INTERN_ACP_THOUGHT_LEVEL", "")
+	t.Setenv("INTERN_MAX_CONCURRENT_WORKERS", "")
 
 	cfg, err := loadConfig(t.TempDir()+"/missing.json", Config{})
 	if err != nil {
@@ -120,6 +121,9 @@ func TestConfigDefaultsToAGY(t *testing.T) {
 	}
 	if cfg.ACPMode != "auto" {
 		t.Fatalf("default ACPMode = %q, want %q", cfg.ACPMode, "auto")
+	}
+	if cfg.MaxConcurrentWorkers != 6 {
+		t.Fatalf("default MaxConcurrentWorkers = %d, want 6", cfg.MaxConcurrentWorkers)
 	}
 
 	override, err := loadConfig(t.TempDir()+"/missing.json", Config{
@@ -150,16 +154,26 @@ func TestAntigravityDetectionAndSessionMeta(t *testing.T) {
 	if !agyConn.isAntigravity() || !agyConn.usesAntigravitySystemPrompt() {
 		t.Fatal("expected AGY detection and systemPrompt.append support")
 	}
+	coordProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", "/tmp", "/tmp", "", "intern", Config{}, nil)
+	workerProc := newACPAgentProc(MCPRoleWorker, "worker:w-1", "ch-1", "w-1", "/tmp", "/tmp", "", "intern", Config{}, nil)
+
 	for _, method := range []string{"session/new", "session/resume"} {
-		meta := agyConn.sessionMeta(method)
+		meta := coordProc.sessionMeta(agyConn, method)
 		ag, _ := meta["antigravity"].(map[string]any)
 		eager, _ := ag["eagerMcpServers"].([]string)
 		sp, _ := ag["systemPrompt"].(map[string]any)
-		if len(eager) != 1 || eager[0] != "intern" || sp["append"] != internInstructions {
-			t.Fatalf("%s meta = %#v", method, meta)
+		if len(eager) != 1 || eager[0] != "intern" || sp["append"] != coordinatorInstructions {
+			t.Fatalf("%s coordinator meta = %#v", method, meta)
+		}
+
+		wmeta := workerProc.sessionMeta(agyConn, method)
+		wag, _ := wmeta["antigravity"].(map[string]any)
+		wsp, _ := wag["systemPrompt"].(map[string]any)
+		if wsp["append"] != workerInstructions {
+			t.Fatalf("%s worker meta = %#v", method, wmeta)
 		}
 	}
-	if meta := agyConn.sessionMeta("session/load"); meta != nil {
+	if meta := coordProc.sessionMeta(agyConn, "session/load"); meta != nil {
 		t.Fatalf("session/load should not get _meta, got %#v", meta)
 	}
 
@@ -170,22 +184,22 @@ func TestAntigravityDetectionAndSessionMeta(t *testing.T) {
 	if plainConn.isAntigravity() || plainConn.usesAntigravitySystemPrompt() {
 		t.Fatal("non-AGY harness should not be detected as Antigravity")
 	}
-	if meta := plainConn.sessionMeta("session/new"); meta != nil {
+	if meta := coordProc.sessionMeta(plainConn, "session/new"); meta != nil {
 		t.Fatalf("non-AGY session/new should not get _meta, got %#v", meta)
 	}
 }
 
 func TestAssistantTextKeepsFinalMessage(t *testing.T) {
-	turn := &activeTurn{}
-	turn.appendText("m1", "Let me ")
-	turn.appendText("m1", "check.")
-	turn.endText()
-	if got := turn.assistantText(); got != "Let me check." {
+	rec := &acpTurnRecorder{}
+	rec.appendText("m1", "Let me ")
+	rec.appendText("m1", "check.")
+	rec.endText()
+	if got := rec.assistantText(); got != "Let me check." {
 		t.Fatalf("text before a tool call must survive a silent finish: %q", got)
 	}
-	turn.appendText("m1", "The answer ")
-	turn.appendText("m1", "is 4.")
-	if got := turn.assistantText(); got != "The answer is 4." {
+	rec.appendText("m1", "The answer ")
+	rec.appendText("m1", "is 4.")
+	if got := rec.assistantText(); got != "The answer is 4." {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -249,5 +263,19 @@ func TestRolePermissionBoundariesAndCoordinatorMode(t *testing.T) {
 	}
 	if got := effectiveModeForRole(MCPRoleCoordinator, "plan", true, agyState); got != "plan" {
 		t.Fatalf("coordinator explicit plan mode = %q, want plan", got)
+	}
+
+	// Coordinator AGY command gets isolated --cli_dir_name; workers and non-AGY commands stay unchanged.
+	gotCoord := acpCommandForRole(MCPRoleCoordinator, []string{"agy", "acp"})
+	if len(gotCoord) != 4 || gotCoord[2] != "--cli_dir_name" || gotCoord[3] != "intern-coordinator" {
+		t.Fatalf("acpCommandForRole coordinator = %v", gotCoord)
+	}
+	gotWorker := acpCommandForRole(MCPRoleWorker, []string{"agy", "acp"})
+	if len(gotWorker) != 2 {
+		t.Fatalf("acpCommandForRole worker = %v, want unchanged", gotWorker)
+	}
+	gotOther := acpCommandForRole(MCPRoleCoordinator, []string{"opencode", "acp"})
+	if len(gotOther) != 2 {
+		t.Fatalf("acpCommandForRole opencode = %v, want unchanged", gotOther)
 	}
 }

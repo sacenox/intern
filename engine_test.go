@@ -149,6 +149,15 @@ func TestCoversAndDecideNextStepDeduplication(t *testing.T) {
 	if len(dec.Deliver) != 2 || dec.Deliver[0].ID != 2 || dec.Deliver[1].ID != 3 {
 		t.Fatalf("expected items 2 and 3 delivered, got %+v", dec.Deliver)
 	}
+
+	// Multiple waiting IRVC messages must be delivered one per turn so each gets its own reply thread.
+	irvc1 := InboxItem{ID: 10, Kind: InboxKindIRVCMessage, Status: InboxStatusWaiting, StartsTurn: true}
+	irvc2 := InboxItem{ID: 11, Kind: InboxKindIRVCMessage, Status: InboxStatusWaiting, StartsTurn: true}
+	note := InboxItem{ID: 12, Kind: InboxKindSystemNote, Status: InboxStatusWaiting, StartsTurn: false}
+	dec2 := DecideNextStep(false, []InboxItem{irvc1, irvc2, note})
+	if dec2.Action != StepStartTurn || len(dec2.Deliver) != 2 || dec2.Deliver[0].ID != 10 || dec2.Deliver[1].ID != 12 {
+		t.Fatalf("expected first IRVC message + system note only, got %+v", dec2)
+	}
 }
 
 func TestShouldFallbackReplyQuietAutonomousTurns(t *testing.T) {

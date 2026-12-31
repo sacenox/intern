@@ -431,9 +431,18 @@ func DecideNextStep(running bool, waiting []InboxItem) StepDecision {
 
 	var deliver []InboxItem
 	var withdraw []InboxItem
+	seenIRVC := false
 	for _, item := range waiting {
 		if item.Status != InboxStatusWaiting {
 			continue
+		}
+		if item.Kind == InboxKindIRVCMessage {
+			// Deliver at most one IRVC user message per Space turn so each user
+			// request gets its own deterministic turn, pickup reaction, and reply thread.
+			if seenIRVC {
+				continue
+			}
+			seenIRVC = true
 		}
 		covered := false
 		if item.Kind == InboxKindWorkerDone {

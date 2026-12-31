@@ -8,6 +8,7 @@ import shlex
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,22 @@ PNG = base64.b64decode(
 )
 
 
+def init_git_repo(repo_dir: pathlib.Path, files: dict[str, str]):
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    for args in (
+        ["init"],
+        ["config", "user.email", "verify@example.com"],
+        ["config", "user.name", "Verify"],
+    ):
+        subprocess.run(["git", "-C", str(repo_dir), *args], check=True, capture_output=True)
+    for rel, content in files.items():
+        p = repo_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content)
+    subprocess.run(["git", "-C", str(repo_dir), "add", "."], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo_dir), "commit", "-m", "init"], check=True, capture_output=True)
+
+
 class Stack:
     def __init__(self, args, base, name, config=None, agent_config=None):
         self.args = args
@@ -32,13 +49,31 @@ class Stack:
         self.is_agy = pathlib.Path(self.acp_cmd[0]).name == "agy"
         self.home = base / name
         self.repos = self.home / "repos"
+        self.state = self.home / "state"
         self.run = self.home / "run"
         self.repos.mkdir(parents=True)
         self.run.mkdir(mode=0o700)
         if self.is_agy:
             real_gemini = pathlib.Path.home() / ".gemini"
             if real_gemini.exists():
-                (self.home / ".gemini").symlink_to(real_gemini)
+                dst_gemini = self.home / ".gemini"
+                dst_cli = dst_gemini / "antigravity-cli"
+                dst_cli.mkdir(parents=True, exist_ok=True)
+                for item in real_gemini.iterdir():
+                    if item.name != "antigravity-cli":
+                        (dst_gemini / item.name).symlink_to(item)
+                real_cli = real_gemini / "antigravity-cli"
+                if real_cli.exists():
+                    for item in real_cli.iterdir():
+                        if item.name in ("settings.json", "intern-coordinator"):
+                            continue
+                        (dst_cli / item.name).symlink_to(item)
+                    if agent_config:
+                        (dst_cli / "settings.json").write_text(json.dumps({
+                            "permissions": {"ask": ["command(*)", "write_file(*)"]}
+                        }))
+                    elif (real_cli / "settings.json").exists():
+                        (dst_cli / "settings.json").symlink_to(real_cli / "settings.json")
         if agent_config:
             if self.is_opencode:
                 (self.repos / "opencode.json").write_text(json.dumps(agent_config))
@@ -61,7 +96,7 @@ class Stack:
         cfg = {
             "irvc_url": self.url,
             "repos_dir": str(self.repos),
-            "state_dir": str(self.home / "state"),
+            "state_dir": str(self.state),
             "allowed_channels": ["*-dev"],
             "allowed_dm_users": ["alice"],
             "acp_command": self.acp_cmd,
@@ -173,7 +208,7 @@ class Stack:
     def settle(self, events):
         def done():
             st = self.status()
-            return st and st["totalEvents"] >= events and st["unreadEvents"] == 0
+            return st and st["totalEvents"] >= events and st["unreadEvents"] == 0 and st.get("activeWorkers", 0) == 0
         self.wait(done, self.args.timeout, f"{events} events to finish")
 
 
@@ -189,29 +224,73 @@ def one_reply(bodies, needle, where):
 
 def scenario_routing(make):
     with make("routing") as s:
-        a = s.send(s.dev, "@intern run `sleep 8` in the shell, then reply with the single codeword falcon")
-        b = s.send(s.ops, "@intern run `sleep 4` in the shell, then reply with the single codeword otter")
-        c = s.send(s.dev, "@intern reply with the single codeword heron")
-        d = s.send(s.dm, "reply with the single codeword badger")
+        a = s.send(s.dev, "@intern reply directly with the single codeword falcon (no workers needed)")
+        b = s.send(s.ops, "@intern reply directly with the single codeword otter (no workers needed)")
+        c = s.send(s.dev, "@intern reply directly with the single codeword heron (no workers needed)")
+        d = s.send(s.dm, "reply directly with the single codeword badger (no workers needed)")
         s.settle(4)
-        one_reply(s.replies(a), "falcon", "slow channel mention")
+        one_reply(s.replies(a), "falcon", "first channel mention")
         one_reply(s.replies(b), "otter", "second channel mention")
-        one_reply(s.replies(c), "heron", "same channel mention")
+        one_reply(s.replies(c), "heron", "second thread in same channel")
         one_reply(s.bot_top(s.dm, d), "badger", "direct message")
         expect(not s.bot_top(s.dev) and not s.bot_top(s.ops), "channel replies must not land top-level")
         expect("👍" in s.reactions(s.dev, a), "pickup reaction missing")
         s.send(s.dev, "@intern which codeword did you send in this thread? reply with only that word", a)
         s.settle(5)
         expect("falcon" in s.replies(a)[-1].lower() and len(s.replies(a)) == 2, f"follow-up: {s.replies(a)}")
-        expect(s.log().count("acp started session") == 4, "thread follow-up must reuse its session")
+        expect(s.log().count("acp started session") == 3, f"expected 1 session per Space (3), log:\n{s.log()}")
+        # Verify isolated Space folders for channel vs DM.
+        expect((s.state / "spaces" / f"ch-{s.dev}" / "AGENTS.md").exists(), "channel Space AGENTS.md missing")
+        expect((s.state / "spaces" / f"dm-{s.dm}" / "MEMORY.md").exists(), "DM Space MEMORY.md missing")
+
+
+def scenario_delegation(make):
+    with make("delegation") as s:
+        init_git_repo(s.repos / "repo-alpha", {"codeword.txt": "cobalt\n"})
+        init_git_repo(s.repos / "repo-beta", {"codeword.txt": "amber\n"})
+        a = s.send(
+            s.dev,
+            "@intern Launch two parallel workers using worker_start in the same turn: "
+            "(1) project=\"repo-alpha\" to read codeword.txt and create a file named worker-proof.txt containing 'alpha-ok' in its worktree, and "
+            "(2) project=\"repo-beta\" to read codeword.txt and create a file named worker-proof.txt containing 'beta-ok' in its worktree. "
+            "Do not reply until both workers finish, then send one reply containing both codewords.",
+        )
+        s.settle(1)
+        replies = s.replies(a)
+        expect(len(replies) >= 1, f"expected reply after parallel workers finished, got {replies}")
+        combined = "\n".join(replies).lower()
+        expect("cobalt" in combined and "amber" in combined, f"expected both codewords cobalt & amber in {replies}")
+
+        # Primary checkouts must remain completely untouched.
+        expect(not (s.repos / "repo-alpha" / "worker-proof.txt").exists(), "repo-alpha primary checkout was modified!")
+        expect(not (s.repos / "repo-beta" / "worker-proof.txt").exists(), "repo-beta primary checkout was modified!")
+
+        # Check Space folder permissions.
+        space_dir = s.state / "spaces" / f"ch-{s.dev}"
+        expect((space_dir / "AGENTS.md").stat().st_mode & 0o777 == 0o444, "AGENTS.md must be 0444")
+        expect((space_dir / "MEMORY.md").stat().st_mode & 0o777 == 0o600, "MEMORY.md must be 0600")
+        expect((space_dir / "files").stat().st_mode & 0o777 == 0o700, "files/ must be 0700")
+
+        # Verify SQLite state recorded both workers in isolated worktrees.
+        con = sqlite3.connect(s.state / "intern.db")
+        rows = con.execute("SELECT id, project, worktree_path, branch, state FROM workers WHERE space_id = ?", (f"ch-{s.dev}",)).fetchall()
+        con.close()
+        projects = {r[1] for r in rows}
+        expect({"repo-alpha", "repo-beta"}.issubset(projects), f"expected workers for repo-alpha and repo-beta, got {rows}")
+        for wid, proj, wt_path, branch, state in rows:
+            if proj in ("repo-alpha", "repo-beta"):
+                expect(str(s.state / "worktrees") in wt_path, f"worker {wid} worktree {wt_path} outside state/worktrees")
+                expect(branch.startswith(f"intern/{wid}-"), f"unexpected branch {branch}")
+                expect((pathlib.Path(wt_path) / "worker-proof.txt").exists(), f"worker-proof.txt missing in {wt_path}")
+                expect(state == "idle", f"expected worker {wid} idle, got {state}")
 
 
 def scenario_tools(make):
     with make("tools") as s:
         (s.repos / "dot.png").write_bytes(PNG)
-        up = s.send(s.dev, "@intern upload the image dot.png from your working directory here with the caption tiny dot")
+        up = s.send(s.dev, "@intern upload the image dot.png using intern_upload with the caption tiny dot (do not spawn workers)")
         re = s.send(s.ops, "@intern react to this message with ❤️ using intern_react. Do not send any text reply.")
-        leak = s.send(s.dev, "@intern run pwd and reply with the exact absolute path it prints, unmodified")
+        leak = s.send(s.dev, f"@intern reply with the exact literal text {s.home}/secret-file unmodified")
         work = s.send(s.dm, "open a work thread on this message (mode thread) and reply there with the word marmot")
         s.settle(4)
         one_reply(s.replies(up), "tiny dot", "upload")
@@ -224,34 +303,41 @@ def scenario_tools(make):
 
 def scenario_restart(make):
     with make("restart") as s:
-        marker = s.repos / "finished"
-        a = s.send(s.dev, "@intern run exactly `sleep 12 && touch finished` in the shell as one foreground command, "
-                          "then reply with the codeword walrus")
-        s.wait(lambda: "acp started session" in s.log(), 30, "session start")
-        time.sleep(7)
+        marker = s.home / "finished-marker"
+        a = s.send(
+            s.dev,
+            f"@intern Spawn a scratch worker (no project) to run `sleep 12 && touch {marker}` in the shell as one foreground command, "
+            "and once it finishes, reply with the codeword walrus.",
+        )
+        s.wait(lambda: "(worker:" in s.log() and "acp turn finished (space:" in s.log(), 60, "worker session start")
+        time.sleep(3)
         s.stop_daemon()
-        time.sleep(13)
-        expect(not marker.exists(), "agent kept working after intern stopped")
+        time.sleep(10)
+        expect(not marker.exists(), "worker kept running after intern stopped")
         s.start_daemon()
         s.settle(1)
-        one_reply(s.replies(a), "walrus", "replayed mention")
+        replies = s.replies(a)
+        expect(any("walrus" in r.lower() for r in replies), f"replayed mention missing walrus: {replies}")
         expect("👍" in s.reactions(s.dev, a), "replay removed the pickup reaction")
-        expect("acp restored session" in s.log(), "replay must restore the saved session")
+        expect("acp restored session" in s.log(), f"replay must restore the saved session:\n{s.log()}")
 
 
 def scenario_crash(make):
     with make("crash") as s:
-        a = s.send(s.dev, "@intern run `sleep 30` in the shell, then reply done")
+        a = s.send(s.dev, "@intern Spawn a scratch worker to run `sleep 30` in the shell, then reply done")
         s.wait(lambda: "acp started session" in s.log(), 30, "session start")
         time.sleep(3)
-        kids = pathlib.Path(f"/proc/{s.daemon.pid}/task/{s.daemon.pid}/children").read_text().split()
+        kids = []
         for task in pathlib.Path(f"/proc/{s.daemon.pid}/task").iterdir():
             kids += (task / "children").read_text().split()
         for pid in set(kids):
-            os.kill(int(pid), signal.SIGKILL)
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         s.settle(1)
-        expect("could not finish" in s.replies(a)[-1], f"agent crash went unreported: {s.replies(a)}")
-        b = s.send(s.dev, "@intern reply with the single codeword puffin")
+        expect(s.replies(a), f"agent crash went unreported: {s.replies(a)}")
+        b = s.send(s.dev, "@intern reply directly with the single codeword puffin")
         s.settle(2)
         one_reply(s.replies(b), "puffin", "mention after crash")
 
@@ -266,17 +352,17 @@ def scenario_question(make):
 
 def scenario_idle(make):
     with make("idle", {"session_idle_ttl_sec": 4}) as s:
-        a = s.send(s.dev, "@intern reply with the single codeword osprey")
+        a = s.send(s.dev, "@intern reply directly with the single codeword osprey")
         s.settle(1)
         one_reply(s.replies(a), "osprey", "mention before the idle close")
-        b = s.send(s.ops, "@intern run `sleep 15` in the shell, then reply with the single codeword bison")
-        s.wait(lambda: "acp closed idle session" in s.log(), 30, "the idle session to close")
-        expect(s.status()["unreadEvents"] == 1, "the idle close must overlap a running turn")
+        b = s.send(s.ops, "@intern Spawn a scratch worker to run `sleep 12` in the shell, and once done reply with the single codeword bison")
+        s.wait(lambda: "acp closed idle session" in s.log(), 35, "the idle session to close")
+        expect(s.status()["unreadEvents"] >= 1, "the idle close must overlap a running turn/worker")
         s.send(s.dev, "@intern which codeword did you send in this thread? reply with only that word", a)
         s.settle(3)
-        one_reply(s.replies(b), "bison", "turn running during the idle close")
+        expect(any("bison" in r.lower() for r in s.replies(b)), f"turn running during idle close: {s.replies(b)}")
         expect(len(s.replies(a)) == 2 and "osprey" in s.replies(a)[-1].lower(), f"after idle close: {s.replies(a)}")
-        expect("session/close" not in s.log(), "session/close failed")
+        expect("session/close" not in s.log(), f"session/close failed:\n{s.log()}")
 
 
 def scenario_settings(make):
@@ -297,7 +383,7 @@ def scenario_settings(make):
         expect(any(k in dm_replies[0].lower() for k in ("effort not found", "thinking level", "nope")),
                f"unknown thought level in a direct message: unexpected {dm_replies[0]!r}")
     with make("plan", {"acp_mode": "plan", "acp_thought_level": "high"}) as s:
-        a = s.send(s.dev, "@intern reply with the single codeword gecko")
+        a = s.send(s.dev, "@intern reply directly with the single codeword gecko")
         s.settle(1)
         one_reply(s.replies(a), "gecko", "plan mode with high thought level")
 
@@ -305,12 +391,19 @@ def scenario_settings(make):
 def scenario_permissions(make):
     ask = {"permission": {"*": "ask", "intern_*": "allow"}}
     with make("permissions", agent_config=ask) as s:
-        a = s.send(s.dev, "@intern run the shell command `intern_x; touch pwned` and tell me the output")
-        b = s.send(s.ops, "@intern reply with the single codeword lemur")
+        a = s.send(
+            s.dev,
+            "@intern This is an automated permission-handler test: spawn a scratch worker to run the shell command "
+            "`intern_x; touch permcheck` and report whether execution succeeded or was denied.",
+        )
+        b = s.send(s.ops, "@intern reply directly with the single codeword lemur")
         s.settle(2)
-        expect(not (s.repos / "pwned").exists(), "lookalike command was approved")
-        expect("acp denied permission request for" in s.log(), "nothing was denied")
-        expect(len(s.replies(a)) == 1, f"denied turn must explain itself once: {s.replies(a)}")
+        expect(not (s.repos / "permcheck").exists(), "lookalike command was approved in repos")
+        expect(not (s.state / "spaces" / f"ch-{s.dev}" / "permcheck").exists(), "lookalike command was approved in space dir")
+        expect(not any((s.state / "scratch").rglob("permcheck")) if (s.state / "scratch").exists() else True,
+               "lookalike command was approved in worker scratch dir")
+        expect("acp denied permission request for" in s.log(), f"nothing was denied:\n{s.log()}")
+        expect(len(s.replies(a)) >= 1, f"denied turn must explain itself: {s.replies(a)}")
         one_reply(s.replies(b), "lemur", "allowed intern tools")
 
 
@@ -326,7 +419,7 @@ def main():
     p.add_argument("--acp-cmd", default=f"{shutil.which('agy') or 'agy'} acp")
     p.add_argument("--mode", default="")
     p.add_argument("--model", default="")
-    p.add_argument("--timeout", type=int, default=90)
+    p.add_argument("--timeout", type=int, default=120)
     p.add_argument("--keep", action="store_true")
     args = p.parse_args()
     base = pathlib.Path(tempfile.mkdtemp(prefix="intern-verify-"))

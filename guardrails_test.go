@@ -100,12 +100,3 @@ func TestNormalizeReaction(t *testing.T) {
 		}
 	}
 }
-
-func TestThreadKeyForEvent(t *testing.T) {
-	if got := threadKeyForEvent(QueueEvent{ChannelID: 54, MessageID: 100}); got != "54:100" {
-		t.Fatalf("top-level thread key: got %q, want 54:100", got)
-	}
-	if got := threadKeyForEvent(QueueEvent{ChannelID: 54, MessageID: 105, ThreadRootID: 100}); got != "54:100" {
-		t.Fatalf("thread reply key: got %q, want 54:100", got)
-	}
-}

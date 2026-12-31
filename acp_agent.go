@@ -153,6 +153,22 @@ func (p *acpAgentProc) mcpServersParam() []map[string]any {
 	}
 }
 
+func acpCommandForRole(role MCPRole, baseCmd []string) []string {
+	cmd := slices.Clone(baseCmd)
+	if role != MCPRoleCoordinator || len(cmd) < 2 {
+		return cmd
+	}
+	if !strings.EqualFold(filepath.Base(cmd[0]), "agy") || cmd[1] != "acp" {
+		return cmd
+	}
+	for _, arg := range cmd[2:] {
+		if arg == "--cli_dir_name" || strings.HasPrefix(arg, "--cli_dir_name=") {
+			return cmd
+		}
+	}
+	return append(cmd, "--cli_dir_name", "intern-coordinator")
+}
+
 func (p *acpAgentProc) ensureConnLocked(ctx context.Context) (*acpConn, error) {
 	if p.conn != nil && p.conn.alive() {
 		return p.conn, nil
@@ -163,7 +179,8 @@ func (p *acpAgentProc) ensureConnLocked(ctx context.Context) (*acpConn, error) {
 	}
 	p.loaded = false
 
-	conn, err := startACPConn(p.cfg.ACPCommand, p.cwd, p.logger, p.handleRequest, p.handleNotify)
+	cmd := acpCommandForRole(p.role, p.cfg.ACPCommand)
+	conn, err := startACPConn(cmd, p.cwd, p.logger, p.handleRequest, p.handleNotify)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +245,11 @@ func (p *acpAgentProc) openSession(ctx context.Context, conn *acpConn, method, s
 	if meta := p.sessionMeta(conn, method); meta != nil {
 		params["_meta"] = meta
 	}
-	callCtx, cancel := context.WithTimeout(ctx, acpSetupTimeout)
+	timeout := acpSetupTimeout
+	if sessionID != "" {
+		timeout = acpRestoreTimeout
+	}
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	raw, err := conn.call(callCtx, method, params)
 	if err != nil {
@@ -336,6 +357,15 @@ func (p *acpAgentProc) AcquireSession(ctx context.Context, savedSessionID string
 				return "", false, false, ctx.Err()
 			}
 			p.logger.Printf("acp %s %s failed (%v); creating new session (%s)", method, savedSessionID, restoreErr, p.agentKey)
+			// Restart the subprocess if session/resume failed or timed out so a wedged
+			// restore request cannot block the fallback session/new call.
+			p.conn.close()
+			p.conn = nil
+			p.loaded = false
+			conn, err = p.ensureConnLocked(ctx)
+			if err != nil {
+				return "", false, false, err
+			}
 		}
 	}
 
@@ -420,6 +450,12 @@ func (p *acpAgentProc) IsBusy() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.activeRec != nil
+}
+
+func (p *acpAgentProc) Alive() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.conn != nil && p.conn.alive()
 }
 
 func (p *acpAgentProc) LastUsed() time.Time {

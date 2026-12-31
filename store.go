@@ -15,6 +15,21 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type QueueEvent struct {
+	Seq          int64  `json:"seq,omitempty"`
+	Kind         string `json:"kind"`
+	ChannelID    int64  `json:"channelId"`
+	ChannelType  string `json:"channelType"`
+	ChannelName  string `json:"channelName"`
+	Scope        string `json:"scope,omitempty"`
+	MessageID    int64  `json:"messageId"`
+	ReplyToID    int64  `json:"replyToId,omitempty"`
+	ThreadRootID int64  `json:"threadRootId,omitempty"`
+	Author       string `json:"author"`
+	Body         string `json:"body"`
+	CreatedAt    int64  `json:"createdAt"`
+}
+
 type SpaceRecord struct {
 	SpaceID       string
 	ChannelID     int64
