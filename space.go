@@ -38,6 +38,15 @@ type SpaceFileEntry struct {
 	Size int64  `json:"size"`
 }
 
+type SpaceFileMeta struct {
+	Name      string `json:"name"`
+	Size      int64  `json:"size"`
+	UpdatedAt int64  `json:"updatedAt"`
+	ReadOnly  bool   `json:"readOnly"`
+}
+
+var ErrMemoryConflict = errors.New("MEMORY.md was modified since last read")
+
 type SpaceManager struct {
 	stateDir   string
 	reposDir   string
@@ -354,6 +363,175 @@ func (sm *SpaceManager) WriteMemory(spaceID, content, mode string) (totalBytes i
 			totalBytes, MemorySoftWarnBytes, MemoryHardCapBytes)
 	}
 	return totalBytes, warning, nil
+}
+
+func sha256HexBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func (sm *SpaceManager) MemoryStat(spaceID string) (sizeBytes int64, updatedAt int64, err error) {
+	p := sm.MemoryPath(spaceID)
+	st, err := os.Lstat(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return 0, 0, errors.New("MEMORY.md is not a regular file")
+	}
+	return st.Size(), st.ModTime().Unix(), nil
+}
+
+// ReadMemoryFull reads all of MEMORY.md safely and returns its sha256 hash and metadata.
+func (sm *SpaceManager) ReadMemoryFull(spaceID string) (content, hash string, sizeBytes int64, updatedAt int64, warning string, err error) {
+	mu := sm.memoryLock(spaceID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	p := sm.MemoryPath(spaceID)
+	st, statErr := os.Lstat(p)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return "", sha256HexBytes(nil), 0, 0, "", nil
+		}
+		return "", "", 0, 0, "", statErr
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", "", 0, 0, "", errors.New("MEMORY.md is not a regular file")
+	}
+	raw, err := readNoFollow(p, MemoryHardCapBytes)
+	if err != nil {
+		return "", "", 0, 0, "", err
+	}
+	sizeBytes = int64(len(raw))
+	updatedAt = st.ModTime().Unix()
+	if sizeBytes >= MemorySoftWarnBytes {
+		warning = fmt.Sprintf("MEMORY.md is %d bytes (soft limit %d bytes, hard cap %d bytes); trim stale notes soon.",
+			sizeBytes, MemorySoftWarnBytes, MemoryHardCapBytes)
+	}
+	return string(raw), sha256HexBytes(raw), sizeBytes, updatedAt, warning, nil
+}
+
+// WriteMemoryChecked writes MEMORY.md with optional optimistic concurrency via expectedHash.
+func (sm *SpaceManager) WriteMemoryChecked(spaceID, content, expectedHash string) (newHash string, totalBytes int, updatedAt int64, warning string, err error) {
+	if !utf8.ValidString(content) {
+		return "", 0, 0, "", errors.New("MEMORY.md content must be valid UTF-8")
+	}
+	if len(content) > MemoryHardCapBytes {
+		return "", 0, 0, "", fmt.Errorf("MEMORY.md exceeds hard cap of %d bytes (%d bytes); trim content before saving",
+			MemoryHardCapBytes, len(content))
+	}
+	mu := sm.memoryLock(spaceID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	if err := os.MkdirAll(sm.SpaceDir(spaceID), 0o700); err != nil {
+		return "", 0, 0, "", err
+	}
+	p := sm.MemoryPath(spaceID)
+	if expectedHash != "" {
+		existing, rerr := readNoFollow(p, MemoryHardCapBytes)
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return "", 0, 0, "", rerr
+		}
+		curHash := sha256HexBytes(existing)
+		if !strings.EqualFold(strings.TrimSpace(expectedHash), curHash) {
+			return curHash, len(existing), 0, "", ErrMemoryConflict
+		}
+	}
+	raw := []byte(content)
+	if err := atomicWriteFile(p, raw, 0o600); err != nil {
+		return "", 0, 0, "", err
+	}
+	if st, statErr := os.Lstat(p); statErr == nil {
+		updatedAt = st.ModTime().Unix()
+	}
+	totalBytes = len(raw)
+	if totalBytes >= MemorySoftWarnBytes {
+		warning = fmt.Sprintf("MEMORY.md is now %d bytes (soft limit %d bytes, hard cap %d bytes); consider trimming stale notes.",
+			totalBytes, MemorySoftWarnBytes, MemoryHardCapBytes)
+	}
+	return sha256HexBytes(raw), totalBytes, updatedAt, warning, nil
+}
+
+// ReadAgentsMD reads the auto-generated read-only AGENTS.md safely without following symlinks.
+func (sm *SpaceManager) ReadAgentsMD(spaceID string) (content string, sizeBytes int64, updatedAt int64, err error) {
+	p := sm.AgentsPath(spaceID)
+	st, err := os.Lstat(p)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", 0, 0, errors.New("AGENTS.md is not a regular file")
+	}
+	raw, err := readNoFollow(p, SpaceFileMaxOnDisk)
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return string(raw), int64(len(raw)), st.ModTime().Unix(), nil
+}
+
+// ListSpaceFilesMeta returns AGENTS.md (readOnly=true) followed by symlink-free files in files/.
+func (sm *SpaceManager) ListSpaceFilesMeta(spaceID string) ([]SpaceFileMeta, error) {
+	var out []SpaceFileMeta
+	if st, err := os.Lstat(sm.AgentsPath(spaceID)); err == nil && st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular() {
+		out = append(out, SpaceFileMeta{
+			Name:      "AGENTS.md",
+			Size:      st.Size(),
+			UpdatedAt: st.ModTime().Unix(),
+			ReadOnly:  true,
+		})
+	}
+	root := sm.FilesDir(spaceID)
+	if st, err := os.Lstat(root); err == nil && st.Mode()&os.ModeSymlink == 0 && st.IsDir() {
+		var files []SpaceFileMeta
+		var walk func(dir, prefix string) error
+		walk = func(dir, prefix string) error {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				name := e.Name()
+				if strings.HasPrefix(name, ".tmp-") {
+					continue
+				}
+				full := filepath.Join(dir, name)
+				fst, err := os.Lstat(full)
+				if err != nil || fst.Mode()&os.ModeSymlink != 0 {
+					continue
+				}
+				rel := name
+				if prefix != "" {
+					rel = prefix + "/" + name
+				}
+				if fst.IsDir() {
+					if err := walk(full, rel); err != nil {
+						return err
+					}
+					continue
+				}
+				if fst.Mode().IsRegular() {
+					files = append(files, SpaceFileMeta{
+						Name:      rel,
+						Size:      fst.Size(),
+						UpdatedAt: fst.ModTime().Unix(),
+						ReadOnly:  false,
+					})
+				}
+			}
+			return nil
+		}
+		if err := walk(root, ""); err != nil {
+			return nil, err
+		}
+		sort.Slice(files, func(i, j int) bool { return files[i].Name < files[j].Name })
+		out = append(out, files...)
+	}
+	return out, nil
 }
 
 // ValidateRelativeSpacePath validates a relative path inside a Space's files/ folder.

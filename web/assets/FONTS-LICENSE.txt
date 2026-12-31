@@ -1,0 +1,9 @@
+Bundled fonts in this directory are licensed under the SIL Open Font License, Version 1.1 (OFL-1.1):
+
+- Figtree Variable (figtree-latin-wght-normal.woff2, figtree-latin-ext-wght-normal.woff2)
+  Copyright 2021 The Figtree Project Authors (https://github.com/erikdkennedy/figtree)
+  Packaged via @fontsource-variable/figtree (SIL OFL 1.1).
+
+- JetBrains Mono Variable (jetbrains-mono-latin-wght-normal.woff2)
+  Copyright 2020 JetBrains s.r.o. (https://www.jetbrains.com/lp/mono/)
+  Packaged via @fontsource-variable/jetbrains-mono (SIL OFL 1.1).

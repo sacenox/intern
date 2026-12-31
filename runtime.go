@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -294,6 +297,7 @@ func (rt *Runtime) EnsureSpace(ch IrvcChannel) (SpaceRecord, error) {
 	if err := rt.refreshSpaceFiles(&sp); err != nil {
 		return SpaceRecord{}, err
 	}
+	rt.daemon.notifyUI("space")
 	return sp, nil
 }
 
@@ -338,6 +342,7 @@ func (rt *Runtime) EnqueueIRVCMessage(ch IrvcChannel, ev QueueEvent) error {
 	if added {
 		rt.daemon.logger.Printf("queued %s inbox=%d space=%s channel=%d(%s) msg=%d by=%s",
 			ev.Kind, inboxID, sp.SpaceID, ev.ChannelID, ev.ChannelName, ev.MessageID, ev.Author)
+		rt.daemon.notifyUI("inbox")
 		rt.notifySpace(sp.SpaceID)
 	}
 	return nil
@@ -636,11 +641,13 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 	rt.activeSpaceByID[sp.SpaceID] = turn
 	rt.activeSpaceByTurn[turn.turnID] = turn
 	rt.mu.Unlock()
+	rt.daemon.notifyUI("space_turn_start")
 	defer func() {
 		rt.mu.Lock()
 		delete(rt.activeSpaceByID, sp.SpaceID)
 		delete(rt.activeSpaceByTurn, turn.turnID)
 		rt.mu.Unlock()
+		rt.daemon.notifyUI("space_turn_end")
 	}()
 
 	proc, err := rt.spaceProcFor(ctx, sp.SpaceID)
@@ -734,6 +741,8 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 func (rt *Runtime) postCoordinatorFallback(ctx context.Context, proc *acpAgentProc, turn *spaceTurn, text string) error {
 	blocked := rt.daemon.checkContent(turn.space.ChannelID, text)
 	if blocked != nil {
+		_, threadRootID, _ := turn.originSnapshot()
+		rt.daemon.recordGuardrailBlock(turn.space.SpaceID, threadRootID, blocked.Error())
 		rt.daemon.logger.Printf("fallback reply blocked (%s): %v; prompting rewrite", turn.space.SpaceID, blocked)
 		_, rewritten, _, err := proc.Prompt(ctx, fmt.Sprintf(
 			"Your previous reply was not posted because: %v. Rewrite it cleanly and send it with intern_reply(turn=%q).",
@@ -963,6 +972,7 @@ func (rt *Runtime) executeWorkerTurn(ctx context.Context, workerID string, batch
 		return
 	}
 	_ = rt.store.SetWorkerState(w.ID, WorkerStateRunning)
+	rt.daemon.notifyUI("worker_running")
 
 	sp, err := rt.store.GetSpace(w.SpaceID)
 	if err != nil {
@@ -1073,6 +1083,7 @@ func (rt *Runtime) executeWorkerTurn(ctx context.Context, workerID string, batch
 		rt.daemon.logger.Printf("worker %s complete error: %v", w.ID, cerr)
 		return
 	}
+	rt.daemon.notifyUI("worker_complete")
 	if woke {
 		rt.notifySpace(spaceID)
 	}
@@ -1197,6 +1208,7 @@ func (rt *Runtime) StartWorker(spaceID string, turn *spaceTurn, title, prompt, p
 	if turn != nil {
 		turn.markDispatchedWork()
 	}
+	rt.daemon.notifyUI("worker_start")
 	rt.notifyWorker(created.ID)
 	return created, nil
 }
@@ -1231,6 +1243,7 @@ func (rt *Runtime) SendWorker(spaceID string, turn *spaceTurn, workerID, message
 	if turn != nil {
 		turn.markDispatchedWork()
 	}
+	rt.daemon.notifyUI("worker_send")
 	rt.notifyWorker(workerID)
 	return updated, nil
 }
@@ -1254,6 +1267,7 @@ func (rt *Runtime) AnswerWorker(spaceID string, turn *spaceTurn, workerID, quest
 	if turn != nil {
 		turn.markDispatchedWork()
 	}
+	rt.daemon.notifyUI("worker_answer")
 	rt.notifyWorker(workerID)
 	return updated, nil
 }
@@ -1276,6 +1290,7 @@ func (rt *Runtime) StopWorker(spaceID string, workerID string) (WorkerRecord, er
 		if proc != nil {
 			proc.CancelActive()
 		}
+		rt.daemon.notifyUI("worker_stop")
 		return rt.store.GetWorker(workerID)
 	}
 
@@ -1285,6 +1300,7 @@ func (rt *Runtime) StopWorker(spaceID string, workerID string) (WorkerRecord, er
 	if err != nil {
 		return WorkerRecord{}, err
 	}
+	rt.daemon.notifyUI("worker_stop")
 	if wokeSpace {
 		rt.notifySpace(spaceID)
 	}
@@ -1326,6 +1342,7 @@ func (rt *Runtime) ArchiveWorker(spaceID string, turn *spaceTurn, workerID strin
 	if turn != nil {
 		turn.markHousekeeping()
 	}
+	rt.daemon.notifyUI("worker_archive")
 	if wokeSpace {
 		rt.notifySpace(spaceID)
 	}
@@ -1402,6 +1419,120 @@ func (rt *Runtime) evictIdle(ctx context.Context) {
 		close(item.doneCh)
 		rt.mu.Unlock()
 	}
+	if len(idleSpaces) > 0 || len(idleWorkers) > 0 {
+		rt.daemon.notifyUI("evict")
+	}
+}
+
+type DaemonProcInfo struct {
+	PID       int    `json:"pid"`
+	Role      string `json:"role"`
+	Target    string `json:"target"`
+	SpaceID   string `json:"spaceId"`
+	WorkerID  string `json:"workerId,omitempty"`
+	StartedAt int64  `json:"startedAt"`
+	UptimeSec int64  `json:"uptimeSec"`
+	RSSBytes  int64  `json:"rssBytes,omitempty"`
+	State     string `json:"state"`
+}
+
+func (rt *Runtime) ActiveProcs() []DaemonProcInfo {
+	if rt == nil {
+		return []DaemonProcInfo{}
+	}
+	rt.mu.Lock()
+	var snaps []acpProcSnapshot
+	for _, p := range rt.spaceProcs {
+		if snap, ok := p.ProcSnapshot(); ok {
+			snaps = append(snaps, snap)
+		}
+	}
+	for _, p := range rt.workerProcs {
+		if snap, ok := p.ProcSnapshot(); ok {
+			snaps = append(snaps, snap)
+		}
+	}
+	rt.mu.Unlock()
+
+	now := time.Now()
+	ttl := time.Duration(rt.daemon.cfg.SessionIdleTTLSec) * time.Second
+	out := make([]DaemonProcInfo, 0, len(snaps))
+	for _, s := range snaps {
+		target := s.SpaceID
+		if s.Role == MCPRoleCoordinator {
+			if rt.store != nil {
+				if sp, err := rt.store.GetSpace(s.SpaceID); err == nil {
+					target = formatSpaceDisplayName(sp)
+				}
+			}
+		} else {
+			target = s.WorkerID
+			if rt.store != nil {
+				if w, err := rt.store.GetWorker(s.WorkerID); err == nil {
+					proj := w.Project
+					if proj == "" {
+						proj = "scratch"
+					}
+					target = fmt.Sprintf("%s · %s", w.ID, proj)
+				}
+			}
+		}
+		state := "running"
+		if !s.Busy {
+			rem := max(ttl-now.Sub(s.LastUsed), 0)
+			mins := int(rem.Round(time.Minute) / time.Minute)
+			state = fmt.Sprintf("idle · TTL %dm", mins)
+		}
+		uptime := int64(max(now.Sub(s.StartedAt), 0) / time.Second)
+		out = append(out, DaemonProcInfo{
+			PID:       s.PID,
+			Role:      string(s.Role),
+			Target:    target,
+			SpaceID:   s.SpaceID,
+			WorkerID:  s.WorkerID,
+			StartedAt: s.StartedAt.Unix(),
+			UptimeSec: uptime,
+			RSSBytes:  readProcRSSBytes(s.PID),
+			State:     state,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Role != out[j].Role {
+			return out[i].Role < out[j].Role
+		}
+		return out[i].PID < out[j].PID
+	})
+	return out
+}
+
+func formatSpaceDisplayName(sp SpaceRecord) string {
+	name := strings.TrimSpace(sp.ChannelName)
+	if name == "" {
+		return sp.SpaceID
+	}
+	if sp.IsDM {
+		return "@" + strings.TrimPrefix(name, "@")
+	}
+	return "#" + strings.TrimPrefix(name, "#")
+}
+
+func readProcRSSBytes(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/statm", pid))
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return 0
+	}
+	pages, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || pages <= 0 {
+		return 0
+	}
+	return pages * int64(os.Getpagesize())
 }
 
 // resolveUploadPath strictly restricts uploads to symlink-free relative files inside <space_dir>/files/.

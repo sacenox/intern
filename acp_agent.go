@@ -484,6 +484,33 @@ func (p *acpAgentProc) SessionID() string {
 	return p.sessionID
 }
 
+type acpProcSnapshot struct {
+	PID       int
+	Role      MCPRole
+	SpaceID   string
+	WorkerID  string
+	StartedAt time.Time
+	LastUsed  time.Time
+	Busy      bool
+}
+
+func (p *acpAgentProc) ProcSnapshot() (acpProcSnapshot, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.conn == nil || !p.conn.alive() {
+		return acpProcSnapshot{}, false
+	}
+	return acpProcSnapshot{
+		PID:       p.conn.pid(),
+		Role:      p.role,
+		SpaceID:   p.spaceID,
+		WorkerID:  p.workerID,
+		StartedAt: p.conn.startedAt,
+		LastUsed:  p.lastUsed,
+		Busy:      p.activeRec != nil,
+	}, true
+}
+
 // CloseIdle closes the ACP session cleanly via session/close (if supported) and shuts down the subprocess.
 func (p *acpAgentProc) CloseIdle(ctx context.Context) {
 	p.mu.Lock()
