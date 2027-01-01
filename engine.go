@@ -438,7 +438,7 @@ func DecideNextStep(running bool, waiting []InboxItem) StepDecision {
 		}
 		if item.Kind == InboxKindIRVCMessage {
 			// Deliver at most one IRVC user message per Space turn so each user
-			// request gets its own deterministic turn, pickup reaction, and reply thread.
+			// request gets its own deterministic turn and reply thread.
 			if seenIRVC {
 				continue
 			}
@@ -514,7 +514,7 @@ func ShouldFallbackReply(in FallbackInput) FallbackAction {
 
 	// User-triggered turn.
 	if in.DispatchedWork {
-		// If the coordinator dispatched workers and chose to stay quiet (only 👍 reaction),
+		// If the coordinator dispatched workers and chose to stay quiet,
 		// do not treat that as an error; if it emitted brief acknowledgement text, post it.
 		if text != "" && in.StopReason != "cancelled" {
 			return FallbackPostText

@@ -202,7 +202,7 @@ func TestShouldFallbackReplyQuietAutonomousTurns(t *testing.T) {
 			want: FallbackNone,
 		},
 		{
-			name: "user turn dispatches worker silently with pickup reaction",
+			name: "user turn dispatches worker silently",
 			in:   FallbackInput{HasUserEvent: true, DispatchedWork: true, ActiveWorkers: 1, AssistantText: "", StopReason: "end_turn"},
 			want: FallbackNone,
 		},

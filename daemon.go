@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -167,8 +166,6 @@ func runDaemon(cfg Config, configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Populate bot identity before starting recovered Space turns so ensureReaction
-	// knows our username immediately and never double-toggles pickup reactions.
 	if me, err := d.irvc.Me(); err == nil {
 		d.mu.Lock()
 		d.self = me
@@ -692,31 +689,6 @@ func (d *Daemon) postSpaceFailureNotice(turn *spaceTurn, cause error) error {
 	return err
 }
 
-const pickupReaction = "👍"
-
-func (d *Daemon) ensureReaction(messageID int64, reaction string) (msg IrvcMessage, existed bool, err error) {
-	d.mu.RLock()
-	self := d.self.Username
-	d.mu.RUnlock()
-	if self == "" && d.irvc != nil {
-		if me, merr := d.irvc.Me(); merr == nil {
-			d.mu.Lock()
-			d.self = me
-			d.mu.Unlock()
-			self = me.Username
-		}
-	}
-	msg, err = d.irvc.ToggleReaction(messageID, reaction)
-	if err != nil {
-		return IrvcMessage{}, false, err
-	}
-	if self != "" && slices.Contains(msg.Reactions[reaction], self) {
-		return msg, false, nil
-	}
-	msg, err = d.irvc.ToggleReaction(messageID, reaction)
-	return msg, true, err
-}
-
 // --- HTTP API Helpers & Bearer Token Auth ---
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -1040,12 +1012,7 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var msg IrvcMessage
-	if msgID == ev.MessageID && reaction == pickupReaction {
-		msg, _, err = d.ensureReaction(msgID, reaction)
-	} else {
-		msg, err = d.irvc.ToggleReaction(msgID, reaction)
-	}
+	msg, err := d.irvc.ToggleReaction(msgID, reaction)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return

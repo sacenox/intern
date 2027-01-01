@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func newTestDaemonHTTP(t *testing.T) (*Daemon, *http.ServeMux, string) {
@@ -716,5 +720,166 @@ func TestDaemonReplyModeChannelAndThreadDefault(t *testing.T) {
 	defSent := sent[len(sent)-1]
 	if defSent.ThreadRootID != 200 || defSent.ReplyToID != 0 {
 		t.Fatalf("default thread mode should thread on 200, got %+v", defSent)
+	}
+}
+
+func TestSpaceTurnNoAutoReactAndTriggersTyping(t *testing.T) {
+	var reactCalls atomic.Int32
+	var explicitReactCalls atomic.Int32
+	var postedBody atomic.Value
+
+	irvcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reactions"):
+			reactCalls.Add(1)
+			explicitReactCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(IrvcMessage{
+				ID:        301,
+				ChannelID: 77,
+				Reactions: map[string][]string{"❤️": {"red"}},
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/messages"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []IrvcMessage{{ID: 301, ChannelID: 77, UserID: 2, Username: "xonecas", Body: "@red ping"}},
+				"hasMore":  false,
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			var req struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			postedBody.Store(req.Body)
+			_ = json.NewEncoder(w).Encode(IrvcMessage{ID: 302, ChannelID: 77, Body: req.Body})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/read"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(irvcSrv.Close)
+
+	// Fake ACP server script that replies to initialize, session/new, and session/prompt.
+	fakeACP := filepath.Join(t.TempDir(), "fake-acp.sh")
+	script := `#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fake-acp","version":"0.1"}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m1","content":{"text":"pong"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeACP, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture WS typing indicator sent by executeSpaceTurn via net.Pipe.
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	typingCh := make(chan string, 1)
+	go func() {
+		br := bufio.NewReader(serverConn)
+		var hdr [2]byte
+		if _, err := io.ReadFull(br, hdr[:]); err != nil {
+			return
+		}
+		n := int(hdr[1] & 0x7f)
+		var mask [4]byte
+		if _, err := io.ReadFull(br, mask[:]); err != nil {
+			return
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(br, payload); err != nil {
+			return
+		}
+		for i := range payload {
+			payload[i] ^= mask[i%4]
+		}
+		typingCh <- string(payload)
+	}()
+
+	d, mux, _ := newTestDaemonHTTP(t)
+	d.cfg.ACPCommand = []string{fakeACP}
+	d.cfg.ACPMode = "none"
+	d.irvc = newIrvcClient(irvcSrv.URL, "irvc_testtoken")
+	d.ws = &wsConn{conn: clientConn, br: bufio.NewReader(clientConn)}
+	t.Cleanup(func() { d.runtime.Close() })
+
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 77, Type: "text", Name: "shitposting"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := QueueEvent{
+		Kind:        "mention",
+		ChannelID:   77,
+		ChannelType: "text",
+		ChannelName: "shitposting",
+		Scope:       "shared",
+		MessageID:   301,
+		Author:      "xonecas",
+		Body:        "@red ping",
+	}
+	if _, _, err := d.store.EnqueueIRVCMessage(sp.SpaceID, ev); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := d.store.ClaimNextTurn(TargetSpace, sp.SpaceID)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("ClaimNextTurn = %+v err=%v", batch, err)
+	}
+
+	d.runtime.executeSpaceTurn(t.Context(), sp.SpaceID, batch)
+
+	// Incoming mention must NOT automatically call ToggleReaction.
+	if got := reactCalls.Load(); got != 0 {
+		t.Fatalf("incoming mention triggered %d automatic reaction call(s), want 0", got)
+	}
+	// Typing indicator must have been sent over WS for channel 77.
+	select {
+	case frame := <-typingCh:
+		var msg struct {
+			Type      string `json:"type"`
+			ChannelID int64  `json:"channelId"`
+		}
+		if err := json.Unmarshal([]byte(frame), &msg); err != nil || msg.Type != "typing" || msg.ChannelID != 77 {
+			t.Fatalf("unexpected typing WS frame: %q (%v)", frame, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for typing indicator WS frame")
+	}
+	if got, _ := postedBody.Load().(string); got != "pong" {
+		t.Fatalf("posted reply = %q, want %q", got, "pong")
+	}
+
+	// Explicit intern_react (/react) still works when intentionally called.
+	tok := d.issueMCPToken(MCPRoleCoordinator, sp.SpaceID, "")
+	turn := &spaceTurn{
+		turnID:          "ch-77:301",
+		space:           sp,
+		primaryEvent:    &ev,
+		originChannelID: 77,
+		originMessageID: 301,
+	}
+	d.runtime.mu.Lock()
+	d.runtime.activeSpaceByID[sp.SpaceID] = turn
+	d.runtime.activeSpaceByTurn[turn.turnID] = turn
+	d.runtime.mu.Unlock()
+	rec := doReq(t, mux, "POST", "/react", map[string]string{
+		"Authorization": "Bearer " + tok,
+		turnHeader:      turn.turnID,
+	}, map[string]any{"reaction": "❤️"})
+	if rec.Code != http.StatusOK || explicitReactCalls.Load() != 1 {
+		t.Fatalf("explicit POST /react expected 200 and 1 call, got %d calls=%d body=%s", rec.Code, explicitReactCalls.Load(), rec.Body.String())
 	}
 }

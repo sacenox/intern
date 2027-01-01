@@ -577,7 +577,7 @@ func TestPersonaInjectionAGYAndGeneric(t *testing.T) {
 		SpaceRecord{SpaceID: "ch-77", ChannelID: 77, ChannelName: "shitposting", Scope: "shared"},
 		"ch-77:100",
 		nil, nil, nil, nil,
-		true, true, false,
+		true, true,
 	)
 	if !strings.HasPrefix(prompt, "INSTRUCTIONS\nYou are Red, sharp-tongued shitposter.") {
 		t.Fatalf("generic first-turn prompt missing persona in INSTRUCTIONS block:\n%s", prompt)

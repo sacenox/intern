@@ -609,17 +609,6 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		}
 	}
 
-	retry := false
-	for _, ev := range irvcEvents {
-		_, existed, err := rt.daemon.ensureReaction(ev.MessageID, pickupReaction)
-		if err != nil {
-			rt.daemon.logger.Printf("pickup react failed (msg=%d): %v", ev.MessageID, err)
-		}
-		if existed {
-			retry = true
-		}
-	}
-
 	turn := &spaceTurn{
 		space:           sp,
 		originChannelID: sp.ChannelID,
@@ -686,7 +675,7 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		rt.daemon.logger.Printf("save space session %s failed: %v", sp.SpaceID, err)
 	}
 
-	promptText := rt.buildCoordinatorPrompt(sp, turn.turnID, irvcEvents, waitOvers, workerDones, systemNotes, fresh, needsPlainInstructions, retry)
+	promptText := rt.buildCoordinatorPrompt(sp, turn.turnID, irvcEvents, waitOvers, workerDones, systemNotes, fresh, needsPlainInstructions)
 	stopReason, assistantText, deniedTool, err := proc.Prompt(ctx, promptText)
 	if ctx.Err() != nil {
 		return
@@ -805,7 +794,7 @@ func (rt *Runtime) buildCoordinatorPrompt(
 	waitOvers []WaitOverPayload,
 	workerDones []WorkerDonePayload,
 	systemNotes []SystemNotePayload,
-	isFresh, includeInstructions, retry bool,
+	isFresh, includeInstructions bool,
 ) string {
 	var b strings.Builder
 	if includeInstructions {
@@ -841,9 +830,6 @@ func (rt *Runtime) buildCoordinatorPrompt(
 			_ = rt.store.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
 		}
 		b.WriteByte('\n')
-	}
-	if retry && len(irvcEvents) > 0 {
-		b.WriteString("This EVENT is a retry after intern restarted. Finish it without repeating messages you already sent.\n\n")
 	}
 	for _, wp := range waitOvers {
 		fmt.Fprintf(&b, "WORKER UPDATE turn=%s space=%s reason=%s\n", turnID, sp.SpaceID, wp.Reason)
