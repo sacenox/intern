@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -425,5 +426,166 @@ func TestACPConnCallReturnsImmediatelyWhenAlreadyClosed(t *testing.T) {
 	}
 	if _, err := c.call(context.Background(), "ping", nil); err == nil {
 		t.Fatal("expected immediate error calling closed acpConn")
+	}
+}
+
+func TestExtraMCPServersAndPermissionMatching(t *testing.T) {
+	spaceDir := t.TempDir()
+	workersOff := false
+	cfg := Config{
+		SocketPath:     "/tmp/red.sock",
+		StateDir:       spaceDir,
+		WorkersEnabled: &workersOff,
+		ExtraMCPServers: []MCPServerConfig{
+			{
+				Name:    "websearch",
+				Command: "npx",
+				Args:    []string{"-y", "websearch-mcp"},
+				Env:     map[string]string{"Z_VAR": "3", "A_VAR": "1", "M_VAR": "2"},
+			},
+			{
+				Name:    "meme-gen",
+				Command: "/usr/local/bin/meme-mcp",
+			},
+		},
+	}
+
+	// Coordinator mcpServersParam keeps built-in "intern" first and appends extras in deterministic order with sorted env keys.
+	coordProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", spaceDir, spaceDir, "", "intern", "tok-1", cfg, nil)
+	servers := coordProc.mcpServersParam()
+	if len(servers) != 3 {
+		t.Fatalf("expected 3 coordinator MCP servers, got %d: %#v", len(servers), servers)
+	}
+	if servers[0]["name"] != "intern" || servers[1]["name"] != "websearch" || servers[2]["name"] != "meme-gen" {
+		t.Fatalf("unexpected server order: %#v", servers)
+	}
+	wsEnv := servers[1]["env"].([]map[string]any)
+	wantKeys := []string{"A_VAR", "M_VAR", "Z_VAR"}
+	if len(wsEnv) != len(wantKeys) {
+		t.Fatalf("websearch env = %#v", wsEnv)
+	}
+	for i, k := range wantKeys {
+		if wsEnv[i]["name"] != k {
+			t.Fatalf("websearch env[%d] = %#v, want sorted key %q", i, wsEnv[i], k)
+		}
+	}
+	memeArgs := servers[2]["args"].([]string)
+	if memeArgs == nil || len(memeArgs) != 0 {
+		t.Fatalf("expected non-nil empty args slice for meme-gen, got %#v", memeArgs)
+	}
+
+	// Worker mcpServersParam must NOT receive extra_mcp_servers.
+	workerProc := newACPAgentProc(MCPRoleWorker, "worker:w-1", "ch-1", "w-1", spaceDir, spaceDir, "", "intern", "tok-2", cfg, nil)
+	workerServers := workerProc.mcpServersParam()
+	if len(workerServers) != 1 || workerServers[0]["name"] != "intern" {
+		t.Fatalf("worker must only get built-in intern MCP server, got %#v", workerServers)
+	}
+
+	// Permission matching for coordinator with workers_enabled=false + extra_mcp_servers.
+	coordCases := []struct {
+		call acpToolCall
+		want bool
+	}{
+		{acpToolCall{Name: "mcp__intern__intern_reply"}, true},
+		{acpToolCall{Name: "mcp__intern__space_memory_write"}, true},
+		{acpToolCall{Name: "mcp__intern__skill_load"}, true},
+		// Worker tools must be rejected when workers_enabled=false.
+		{acpToolCall{Name: "worker_start"}, false},
+		{acpToolCall{Name: "mcp__intern__worker_start"}, false},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "intern", "ToolName": "worker_start"}}, false},
+		// Configured extra MCP servers allowed via standard mcp__<server>__<tool> and other ACP/AGY forms.
+		{acpToolCall{Name: "mcp__websearch__web_search"}, true},
+		{acpToolCall{Title: "mcp__websearch__web_search"}, true},
+		{acpToolCall{Name: "mcp_websearch_web_search"}, true},
+		{acpToolCall{Name: "websearch/web_search"}, true},
+		{acpToolCall{Name: "mcp__meme-gen__make_meme"}, true},
+		{acpToolCall{Name: "mcp_meme_gen_make_meme"}, true},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "websearch", "ToolName": "web_search"}}, true},
+		{acpToolCall{Name: "call_mcp_tool", RawInput: json.RawMessage(`{"ServerName":"websearch_1a2b","ToolName":"fetch"}`)}, true},
+		// Safety rejections: Kind=execute, shell metachars, unconfigured servers, empty tool name.
+		{acpToolCall{Name: "mcp__websearch__web_search", Kind: "execute"}, false},
+		{acpToolCall{Name: "mcp__intern__intern_reply", Kind: "execute"}, false},
+		{acpToolCall{Title: "mcp__websearch__web_search; rm -rf /"}, false},
+		{acpToolCall{Name: "mcp__websearch__"}, false},
+		{acpToolCall{Name: "shell", Title: "mcp__websearch__web_search"}, false},
+		{acpToolCall{Name: "mcp__unconfigured__tool"}, false},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "unconfigured", "ToolName": "tool"}}, false},
+		{acpToolCall{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "websearch", "ToolName": "bad;cmd"}}, false},
+	}
+	for _, tc := range coordCases {
+		got, _ := isAllowedPermissionForRoleWithConfig(MCPRoleCoordinator, tc.call, spaceDir, cfg)
+		if got != tc.want {
+			t.Errorf("coordinator permission(%+v) = %v, want %v", tc.call, got, tc.want)
+		}
+	}
+
+	// Workers must NOT be permitted to invoke coordinator extra_mcp_servers.
+	for _, tc := range []acpToolCall{
+		{Name: "mcp__websearch__web_search"},
+		{Name: "call_mcp_tool", Args: map[string]any{"ServerName": "websearch", "ToolName": "web_search"}},
+	} {
+		if got, _ := isAllowedPermissionForRoleWithConfig(MCPRoleWorker, tc, spaceDir, cfg); got {
+			t.Errorf("worker must not be permitted extra MCP tool %+v", tc)
+		}
+	}
+}
+
+func TestPersonaInjectionAGYAndGeneric(t *testing.T) {
+	// Default (workers enabled, no persona) keeps AGY systemPrompt.append byte-for-byte identical.
+	var agyCaps acpCapabilities
+	if err := json.Unmarshal([]byte(`{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}`), &agyCaps); err != nil {
+		t.Fatal(err)
+	}
+	agyConn := &acpConn{
+		command:   []string{"agy", "acp"},
+		agentInfo: acpAgentInfo{Name: "Antigravity ACP Server"},
+		caps:      agyCaps,
+	}
+	defaultProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-1", "ch-1", "", "/tmp", "/tmp", "", "intern", "tok", Config{}, nil)
+	defMeta := defaultProc.sessionMeta(agyConn, "session/new")
+	defAppend := defMeta["antigravity"].(map[string]any)["systemPrompt"].(map[string]any)["append"].(string)
+	if defAppend != coordinatorInstructions {
+		t.Fatalf("default AGY systemPrompt.append diverged from coordinatorInstructions")
+	}
+
+	// With persona_file + workers_enabled=false: AGY receives persona + minimal operational prompt.
+	workersOff := false
+	redCfg := Config{
+		WorkersEnabled: &workersOff,
+		PersonaText:    "You are Red, sharp-tongued shitposter.",
+	}
+	redProc := newACPAgentProc(MCPRoleCoordinator, "space:ch-77", "ch-77", "", "/tmp", "/tmp", "", "intern", "tok", redCfg, nil)
+	redMeta := redProc.sessionMeta(agyConn, "session/new")
+	redAppend := redMeta["antigravity"].(map[string]any)["systemPrompt"].(map[string]any)["append"].(string)
+	if !strings.HasPrefix(redAppend, "You are Red, sharp-tongued shitposter.") {
+		t.Fatalf("AGY persona prompt should lead with persona, got:\n%s", redAppend)
+	}
+	if strings.Contains(redAppend, "worker_start") || strings.Contains(redAppend, "Space Coordinator") {
+		t.Fatalf("AGY persona+no-workers prompt leaked worker/corporate text:\n%s", redAppend)
+	}
+
+	// Generic non-AGY path (redquill-swe acp): sessionMeta is nil and buildCoordinatorPrompt injects INSTRUCTIONS block.
+	genericConn := &acpConn{
+		command:   []string{"redquill-swe", "acp"},
+		agentInfo: acpAgentInfo{Name: "redquill-swe"},
+	}
+	if meta := redProc.sessionMeta(genericConn, "session/new"); meta != nil {
+		t.Fatalf("generic ACP agent should not receive _meta, got %#v", meta)
+	}
+	rt := &Runtime{daemon: &Daemon{cfg: redCfg}}
+	prompt, _ := rt.buildCoordinatorPrompt(
+		SpaceRecord{SpaceID: "ch-77", ChannelID: 77, ChannelName: "shitposting", Scope: "shared"},
+		"ch-77:100",
+		nil, nil, nil, nil,
+		true, true,
+	)
+	if !strings.HasPrefix(prompt, "INSTRUCTIONS\nYou are Red, sharp-tongued shitposter.") {
+		t.Fatalf("generic first-turn prompt missing persona in INSTRUCTIONS block:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "worker_start") || strings.Contains(prompt, "Space Coordinator") {
+		t.Fatalf("generic persona+no-workers prompt leaked worker/corporate text:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "intern_reply") || !strings.Contains(prompt, "space_memory_write") || !strings.Contains(prompt, "scope=shared") {
+		t.Fatalf("generic persona+no-workers prompt missing operational rules:\n%s", prompt)
 	}
 }

@@ -4,12 +4,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+const maxPersonaFileBytes = 64 * 1024
+
+type MCPServerConfig struct {
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
 
 type Config struct {
 	IrvcURL              string            `json:"irvc_url"`
@@ -18,8 +29,13 @@ type Config struct {
 	StateDir             string            `json:"state_dir"`
 	AllowedChannels      []string          `json:"allowed_channels,omitempty"`
 	AllowedDMUsers       []string          `json:"allowed_dm_users,omitempty"`
+	IgnoredUsers         []string          `json:"ignored_users,omitempty"`
 	ChannelScopes        map[string]string `json:"channel_scopes,omitempty"`
 	SkillDirs            []string          `json:"skill_dirs,omitempty"`
+	PersonaFile          string            `json:"persona_file,omitempty"`
+	WorkersEnabled       *bool             `json:"workers_enabled,omitempty"`
+	ReplyMode            string            `json:"reply_mode,omitempty"`
+	ExtraMCPServers      []MCPServerConfig `json:"extra_mcp_servers,omitempty"`
 	ContextInitialLimit  int               `json:"context_initial_limit,omitempty"`
 	ContextMaxMessages   int               `json:"context_max_messages,omitempty"`
 	ACPCommand           []string          `json:"acp_command,omitempty"`
@@ -30,6 +46,7 @@ type Config struct {
 	MaxConcurrentWorkers int               `json:"max_concurrent_workers,omitempty"`
 	UIAddr               string            `json:"ui_addr,omitempty"`
 	Token                string            `json:"-"`
+	PersonaText          string            `json:"-"`
 }
 
 func configDir() string {
@@ -96,8 +113,27 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if v, ok := os.LookupEnv("INTERN_ALLOWED_DM_USERS"); ok {
 		cfg.AllowedDMUsers = splitCSV(v)
 	}
+	if v, ok := os.LookupEnv("INTERN_IGNORED_USERS"); ok {
+		cfg.IgnoredUsers = splitCSV(v)
+	}
 	if v, ok := os.LookupEnv("INTERN_SKILL_DIRS"); ok {
 		cfg.SkillDirs = splitCSV(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_PERSONA_FILE")); v != "" {
+		cfg.PersonaFile = v
+	}
+	if v, ok := os.LookupEnv("INTERN_WORKERS_ENABLED"); ok {
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" {
+			b, err := strconv.ParseBool(trimmed)
+			if err != nil {
+				return Config{}, fmt.Errorf("invalid INTERN_WORKERS_ENABLED %q: %w", trimmed, err)
+			}
+			cfg.WorkersEnabled = &b
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_REPLY_MODE")); v != "" {
+		cfg.ReplyMode = v
 	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_INITIAL_LIMIT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -151,6 +187,22 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	if len(overrides.SkillDirs) > 0 {
 		cfg.SkillDirs = overrides.SkillDirs
 	}
+	if len(overrides.IgnoredUsers) > 0 {
+		cfg.IgnoredUsers = overrides.IgnoredUsers
+	}
+	if overrides.PersonaFile != "" {
+		cfg.PersonaFile = overrides.PersonaFile
+	}
+	if overrides.WorkersEnabled != nil {
+		b := *overrides.WorkersEnabled
+		cfg.WorkersEnabled = &b
+	}
+	if overrides.ReplyMode != "" {
+		cfg.ReplyMode = overrides.ReplyMode
+	}
+	if len(overrides.ExtraMCPServers) > 0 {
+		cfg.ExtraMCPServers = overrides.ExtraMCPServers
+	}
 	if len(overrides.ACPCommand) > 0 {
 		cfg.ACPCommand = overrides.ACPCommand
 	}
@@ -190,6 +242,23 @@ func loadConfig(path string, overrides Config) (Config, error) {
 		cfg.MaxConcurrentWorkers = 6
 	}
 	cfg.SkillDirs = normalizeSkillDirs(cfg.SkillDirs)
+	cfg.PersonaFile = expandUserPath(cfg.PersonaFile)
+	if cfg.PersonaFile != "" {
+		personaText, err := loadPersonaFile(cfg.PersonaFile)
+		if err != nil {
+			return Config{}, err
+		}
+		cfg.PersonaText = personaText
+	}
+	if err := validateExtraMCPServers(cfg.ExtraMCPServers); err != nil {
+		return Config{}, err
+	}
+	cfg.ReplyMode = strings.ToLower(strings.TrimSpace(cfg.ReplyMode))
+	switch cfg.ReplyMode {
+	case "", "thread", "channel":
+	default:
+		return Config{}, fmt.Errorf("invalid reply_mode %q: use \"thread\" or \"channel\"", cfg.ReplyMode)
+	}
 	cfg.UIAddr = strings.TrimSpace(cfg.UIAddr)
 	if cfg.UIAddr != "" {
 		if err := validateLoopbackAddr(cfg.UIAddr); err != nil {
@@ -247,7 +316,93 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+func (c Config) workersEnabled() bool {
+	if c.WorkersEnabled == nil {
+		return true
+	}
+	return *c.WorkersEnabled
+}
+
+func (c Config) replyMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.ReplyMode), "channel") {
+		return "channel"
+	}
+	return "thread"
+}
+
+func (c Config) isIgnoredUser(username string) bool {
+	target := strings.TrimPrefix(strings.TrimSpace(username), "@")
+	if target == "" || len(c.IgnoredUsers) == 0 {
+		return false
+	}
+	for _, u := range c.IgnoredUsers {
+		trimmed := strings.TrimPrefix(strings.TrimSpace(u), "@")
+		if trimmed != "" && strings.EqualFold(trimmed, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func loadPersonaFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("read persona_file %s: %w", path, err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", fmt.Errorf("stat persona_file %s: %w", path, err)
+	}
+	if !st.Mode().IsRegular() {
+		return "", fmt.Errorf("persona_file %s is not a regular file", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxPersonaFileBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("read persona_file %s: %w", path, err)
+	}
+	if len(data) > maxPersonaFileBytes {
+		return "", fmt.Errorf("persona_file %s exceeds maximum size of %d bytes", path, maxPersonaFileBytes)
+	}
+	if !utf8.Valid(data) || strings.ContainsRune(string(data), 0) {
+		return "", fmt.Errorf("persona_file %s must be valid UTF-8 text", path)
+	}
+	return strings.TrimSpace(string(data)), nil
+}
+
+func validateExtraMCPServers(servers []MCPServerConfig) error {
+	seen := make(map[string]struct{}, len(servers))
+	for i := range servers {
+		name := strings.TrimSpace(servers[i].Name)
+		if name == "" {
+			return fmt.Errorf("extra_mcp_servers[%d]: name is required", i)
+		}
+		if strings.ContainsAny(name, " \t\r\n/") || strings.Contains(name, "__") {
+			return fmt.Errorf("extra_mcp_servers[%d]: invalid server name %q", i, name)
+		}
+		if isInternServerName(name) {
+			return fmt.Errorf("extra_mcp_servers[%d]: server name %q is reserved for built-in intern MCP", i, name)
+		}
+		low := strings.ToLower(name)
+		if _, dup := seen[low]; dup {
+			return fmt.Errorf("extra_mcp_servers[%d]: duplicate server name %q", i, name)
+		}
+		seen[low] = struct{}{}
+
+		cmd := strings.TrimSpace(servers[i].Command)
+		if cmd == "" {
+			return fmt.Errorf("extra_mcp_servers[%d] (%s): command is required", i, name)
+		}
+		servers[i].Name = name
+		servers[i].Command = cmd
+	}
+	return nil
+}
+
 func (c Config) allowsEvent(kind string, ch IrvcChannel, author string) bool {
+	if c.isIgnoredUser(author) {
+		return false
+	}
 	if kind == "dm" || ch.Type == "dm" {
 		if len(c.AllowedDMUsers) == 0 {
 			return false

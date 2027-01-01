@@ -302,7 +302,10 @@ func (rt *Runtime) EnsureSpace(ch IrvcChannel) (SpaceRecord, error) {
 }
 
 func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
-	repos := DiscoverRepos(rt.daemon.cfg.ReposDir)
+	var repos []string
+	if rt.daemon.cfg.workersEnabled() {
+		repos = DiscoverRepos(rt.daemon.cfg.ReposDir)
+	}
 	var skills []SkillSummary
 	if rt.daemon.skills != nil {
 		skills = rt.daemon.skills.List()
@@ -315,7 +318,10 @@ func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
 		Scope:       sp.Scope,
 		InputsRev:   sp.InputsRev,
 	}
-	changed, _, err := rt.spaces.EnsureSpaceDir(info, repos, skills)
+	changed, _, err := rt.spaces.EnsureSpaceDirWithOptions(info, repos, skills, SpaceRenderOptions{
+		WorkersEnabled: rt.daemon.cfg.workersEnabled(),
+		PersonaText:    rt.daemon.cfg.PersonaText,
+	})
 	if err != nil {
 		return err
 	}
@@ -603,17 +609,6 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		}
 	}
 
-	retry := false
-	for _, ev := range irvcEvents {
-		_, existed, err := rt.daemon.ensureReaction(ev.MessageID, pickupReaction)
-		if err != nil {
-			rt.daemon.logger.Printf("pickup react failed (msg=%d): %v", ev.MessageID, err)
-		}
-		if existed {
-			retry = true
-		}
-	}
-
 	turn := &spaceTurn{
 		space:           sp,
 		originChannelID: sp.ChannelID,
@@ -680,7 +675,7 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		rt.daemon.logger.Printf("save space session %s failed: %v", sp.SpaceID, err)
 	}
 
-	promptText := rt.buildCoordinatorPrompt(sp, turn.turnID, irvcEvents, waitOvers, workerDones, systemNotes, fresh, needsPlainInstructions, retry)
+	promptText, pendingSeen := rt.buildCoordinatorPrompt(sp, turn.turnID, irvcEvents, waitOvers, workerDones, systemNotes, fresh, needsPlainInstructions)
 	stopReason, assistantText, deniedTool, err := proc.Prompt(ctx, promptText)
 	if ctx.Err() != nil {
 		return
@@ -720,13 +715,16 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		DeniedTool:          deniedTool,
 	})
 
+	markSeen := true
 	switch action {
 	case FallbackPostText:
 		if err := rt.postCoordinatorFallback(ctx, proc, turn, assistantText); err != nil && ctx.Err() == nil {
+			markSeen = false
 			rt.daemon.logger.Printf("space %s fallback reply failed: %v", sp.SpaceID, err)
 			_ = rt.daemon.postSpaceFailureNotice(turn, err)
 		}
 	case FallbackError:
+		markSeen = false
 		var stopErr error
 		if deniedTool != "" {
 			stopErr = fmt.Errorf("the agent asked for permission to use %s, which intern denies; delegate repo/shell work via worker_start or allow it in the agent's configuration", deniedTool)
@@ -738,6 +736,13 @@ func (rt *Runtime) executeSpaceTurn(ctx context.Context, spaceID string, batch [
 		}
 	}
 
+	if markSeen {
+		for _, seen := range pendingSeen {
+			if merr := rt.store.MarkSeen(seen.ChannelID, seen.MessageID, seen.CreatedAt); merr != nil {
+				rt.daemon.logger.Printf("space %s mark seen error: %v", sp.SpaceID, merr)
+			}
+		}
+	}
 	_ = rt.store.MarkInboxHeard(inboxIDs)
 	_ = rt.store.SetSpaceSession(sp.SpaceID, sessionID, time.Now().Unix())
 }
@@ -792,6 +797,12 @@ func originFromWakeups(waitOvers []WaitOverPayload, dones []WorkerDonePayload) (
 	return 0, 0
 }
 
+type seenCursorUpdate struct {
+	ChannelID int64
+	MessageID int64
+	CreatedAt int64
+}
+
 func (rt *Runtime) buildCoordinatorPrompt(
 	sp SpaceRecord,
 	turnID string,
@@ -799,11 +810,13 @@ func (rt *Runtime) buildCoordinatorPrompt(
 	waitOvers []WaitOverPayload,
 	workerDones []WorkerDonePayload,
 	systemNotes []SystemNotePayload,
-	isFresh, includeInstructions, retry bool,
-) string {
+	isFresh, includeInstructions bool,
+) (string, []seenCursorUpdate) {
 	var b strings.Builder
+	var pendingSeen []seenCursorUpdate
 	if includeInstructions {
-		b.WriteString("INSTRUCTIONS\n" + coordinatorInstructions + "\nEND INSTRUCTIONS\n\n")
+		inst := coordinatorInstructionsWithOptions(rt.daemon.cfg.workersEnabled(), rt.daemon.cfg.PersonaText, rt.daemon.cfg.replyMode())
+		b.WriteString("INSTRUCTIONS\n" + inst + "\nEND INSTRUCTIONS\n\n")
 	}
 	for _, note := range systemNotes {
 		fmt.Fprintf(&b, "SYSTEM NOTE: %s\n\n", note.Note)
@@ -814,29 +827,40 @@ func (rt *Runtime) buildCoordinatorPrompt(
 		opts := catchupOpts{
 			ChannelID:           ev.ChannelID,
 			TriggerThreadRootID: ev.ThreadRootID,
+			Peek:                true,
 		}
 		if isFresh {
 			opts.HasExplicitSince = true
 			opts.SinceID = 0
-			opts.Limit = freshSessionRecentLimit
+			if rt.daemon.cfg.ContextInitialLimit > 0 {
+				opts.Limit = rt.daemon.cfg.ContextInitialLimit
+			} else {
+				opts.Limit = freshSessionRecentLimit
+			}
+		}
+		seen := seenCursorUpdate{
+			ChannelID: ev.ChannelID,
+			MessageID: ev.MessageID,
+			CreatedAt: ev.CreatedAt,
 		}
 		res, err := rt.daemon.catchUpChannel(opts)
 		if err == nil {
-			if ev.MessageID > res.LatestID {
-				_ = rt.store.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
+			if res.LatestID > seen.MessageID {
+				seen.MessageID = res.LatestID
+			}
+			if res.LatestAt > seen.CreatedAt {
+				seen.CreatedAt = res.LatestAt
 			}
 			if shouldEmitWatchContext(ev, res) {
 				if block := formatContextBlock(res); block != "" {
 					b.WriteString(block)
 				}
 			}
-		} else {
-			_ = rt.store.MarkSeen(ev.ChannelID, ev.MessageID, ev.CreatedAt)
+		} else if rt.daemon.logger != nil {
+			rt.daemon.logger.Printf("space %s catchup channel %d warning: %v", sp.SpaceID, ev.ChannelID, err)
 		}
+		pendingSeen = append(pendingSeen, seen)
 		b.WriteByte('\n')
-	}
-	if retry && len(irvcEvents) > 0 {
-		b.WriteString("This EVENT is a retry after intern restarted. Finish it without repeating messages you already sent.\n\n")
 	}
 	for _, wp := range waitOvers {
 		fmt.Fprintf(&b, "WORKER UPDATE turn=%s space=%s reason=%s\n", turnID, sp.SpaceID, wp.Reason)
@@ -881,7 +905,7 @@ func (rt *Runtime) buildCoordinatorPrompt(
 	for _, dp := range workerDones {
 		fmt.Fprintf(&b, "WORKER DONE worker=%s title=%q state=%s summary=%q\n", dp.WorkerID, dp.Title, dp.State, dp.Summary)
 	}
-	return strings.TrimSpace(b.String()) + "\n"
+	return strings.TrimSpace(b.String()) + "\n", pendingSeen
 }
 
 func formatSpaceEventHeader(spaceID, turnID string, ev QueueEvent) string {

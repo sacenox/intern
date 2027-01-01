@@ -66,7 +66,7 @@
 
 ## Deterministic behavior
 
-- **Pickup and typing:** `intern daemon` immediately toggles `👍` on each triggering IRVC message and sends typing indicators every 4 seconds during user-triggered turns.
+- **Typing:** `intern daemon` sends typing indicators every 4 seconds during user-triggered turns.
 - **AGY-first wiring:** When driving `agy acp`, `intern` automatically passes `--include-default-customizations=false` (unless explicitly overridden in `acp_command`) and attaches `_meta.antigravity` (`eagerMcpServers: ["intern"]` and `systemPrompt.append`) on `session/new` and `session/resume`; for non-AGY ACP agents, fresh sessions receive an `INSTRUCTIONS` block.
 - **Zero-symlink Skills Manager:** Configure `skill_dirs` (or `INTERN_SKILL_DIRS`) to point at skill directories (`<dir>/SKILL.md` or `<dir>/<name>/SKILL.md`). Skills are re-scanned fresh on demand without symlinks or restarts, deduplicated by `name` (first directory wins), exposed progressively via compact `Available skills` blocks in coordinator `AGENTS.md` and fresh worker prompts, and loaded on demand via read-only `skill_list` / `skill_load` MCP tools without ever exposing host filesystem paths.
 - **Threading and quoting:** Channel replies always thread under the requesting message (or stay inside an existing thread). Top-level DMs reply inline by default (`mode: "thread"` opens a work thread). Autonomous worker wakeups inherit the originating worker's IRVC thread automatically and also accept explicit `thread_root_id` / `reply_to`.

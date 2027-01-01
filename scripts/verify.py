@@ -234,7 +234,7 @@ def scenario_routing(make):
         one_reply(s.replies(c), "heron", "second thread in same channel")
         one_reply(s.bot_top(s.dm, d), "badger", "direct message")
         expect(not s.bot_top(s.dev) and not s.bot_top(s.ops), "channel replies must not land top-level")
-        expect("👍" in s.reactions(s.dev, a), "pickup reaction missing")
+        expect("👍" not in s.reactions(s.dev, a), "unexpected automatic pickup reaction")
         s.send(s.dev, "@intern which codeword did you send in this thread? reply with only that word", a)
         s.settle(5)
         expect("falcon" in s.replies(a)[-1].lower() and len(s.replies(a)) == 2, f"follow-up: {s.replies(a)}")
@@ -320,7 +320,6 @@ def scenario_restart(make):
         s.settle(1)
         replies = s.replies(a)
         expect(any("walrus" in r.lower() for r in replies), f"replayed mention missing walrus: {replies}")
-        expect("👍" in s.reactions(s.dev, a), "replay removed the pickup reaction")
         expect("acp restored session" in s.log(), f"replay must restore the saved session:\n{s.log()}")
 
 

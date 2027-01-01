@@ -14,7 +14,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -93,8 +92,8 @@ func runDaemon(cfg Config, configPath string) error {
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	skills := newSkillManager(cfg.SkillDirs, logger)
 	_ = skills.Discover()
-	privatePaths := make([]string, 0, 3+len(cfg.SkillDirs))
-	privatePaths = append(privatePaths, cfg.ReposDir, cfg.StateDir, cfg.SocketPath)
+	privatePaths := make([]string, 0, 4+len(cfg.SkillDirs))
+	privatePaths = append(privatePaths, cfg.ReposDir, cfg.StateDir, cfg.SocketPath, cfg.PersonaFile)
 	privatePaths = append(privatePaths, cfg.SkillDirs...)
 	d := &Daemon{
 		cfg:        cfg,
@@ -167,8 +166,6 @@ func runDaemon(cfg Config, configPath string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Populate bot identity before starting recovered Space turns so ensureReaction
-	// knows our username immediately and never double-toggles pickup reactions.
 	if me, err := d.irvc.Me(); err == nil {
 		d.mu.Lock()
 		d.self = me
@@ -464,7 +461,7 @@ func (d *Daemon) catchUp(me IrvcUser) error {
 				d.logger.Printf("ensure space for channel %d(%s) failed: %v", ch.ID, ch.Name, err)
 			}
 		}
-		if ch.Type != "dm" || ch.Unread <= 0 {
+		if ch.Type != "dm" || ch.Unread <= 0 || len(d.cfg.AllowedDMUsers) == 0 {
 			continue
 		}
 		msgs, _, err := d.irvc.Messages(ch.ID, 0)
@@ -473,7 +470,7 @@ func (d *Daemon) catchUp(me IrvcUser) error {
 		}
 		var picked []IrvcMessage
 		for i := len(msgs) - 1; i >= 0 && len(picked) < ch.Unread; i-- {
-			if msgs[i].UserID != me.ID {
+			if msgs[i].UserID != me.ID && !d.cfg.isIgnoredUser(msgs[i].Username) {
 				picked = append(picked, msgs[i])
 			}
 		}
@@ -488,7 +485,7 @@ func (d *Daemon) catchUp(me IrvcUser) error {
 	}
 	for i := len(mentions) - 1; i >= 0; i-- {
 		m := mentions[i]
-		if !m.Unread || m.Kind != "direct" || m.Message.UserID == me.ID {
+		if !m.Unread || m.Kind != "direct" || m.Message.UserID == me.ID || d.cfg.isIgnoredUser(m.Message.Username) {
 			continue
 		}
 		kind := "mention"
@@ -516,7 +513,7 @@ func (d *Daemon) handleWSEvent(me IrvcUser, ev IrvcWSEvent) {
 		delete(d.channels, ev.ChannelID)
 		d.mu.Unlock()
 	case "message":
-		if ev.Message == nil || ev.Message.UserID == me.ID {
+		if ev.Message == nil || ev.Message.UserID == me.ID || d.cfg.isIgnoredUser(ev.Message.Username) {
 			return
 		}
 		ch, ok := d.lookupChannel(ev.Message.ChannelID)
@@ -620,6 +617,9 @@ func (d *Daemon) checkContent(channelID int64, body string) error {
 }
 
 func (d *Daemon) resolveSpaceTarget(turn *spaceTurn, mode string, explicitThreadRootID, explicitReplyToID int64) (replyTarget, error) {
+	if d.cfg.replyMode() == "channel" && !turn.space.IsDM {
+		return replyTarget{ChannelID: turn.space.ChannelID}, nil
+	}
 	ev, _, workStarted := turn.snapshotAnchor()
 	if explicitThreadRootID > 0 || explicitReplyToID > 0 {
 		return replyTarget{
@@ -633,10 +633,18 @@ func (d *Daemon) resolveSpaceTarget(turn *spaceTurn, mode string, explicitThread
 		return replyTarget{ChannelID: turn.space.ChannelID}, nil
 	}
 	latestID := d.latestChannelMessageID(turn.space.ChannelID)
-	return resolveReplyTarget(ev, workStarted, mode, latestID)
+	return resolveReplyTargetWithPolicy(ev, workStarted, mode, latestID, d.cfg.replyMode())
 }
 
 func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicitThreadRootID, explicitReplyToID int64) (IrvcMessage, error) {
+	return d.postSpaceTurnReplyWithRecord(turn, body, mode, explicitThreadRootID, explicitReplyToID, true)
+}
+
+func (d *Daemon) postSpaceTurnReplyWithRecord(turn *spaceTurn, body, mode string, explicitThreadRootID, explicitReplyToID int64, recordSeen bool) (IrvcMessage, error) {
+	if d.cfg.replyMode() == "channel" && !turn.space.IsDM {
+		explicitThreadRootID = 0
+		explicitReplyToID = 0
+	}
 	dedupKey := fmt.Sprintf("%d:%d:%s", explicitThreadRootID, explicitReplyToID, strings.TrimSpace(body))
 	if msg, ok := turn.alreadyPosted(dedupKey); ok {
 		return msg, nil
@@ -657,7 +665,9 @@ func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicit
 	if err != nil {
 		return IrvcMessage{}, err
 	}
-	d.recordPosted(msg)
+	if recordSeen {
+		d.recordPosted(msg)
+	}
 	turn.markReplied(target.StartedWork, target.ThreadRootID)
 	turn.notePosted(dedupKey, msg)
 	return msg, nil
@@ -681,33 +691,8 @@ func (d *Daemon) postSpaceFailureNotice(turn *spaceTurn, cause error) error {
 	if exposesAgent || d.checkContent(turn.space.ChannelID, body) != nil {
 		body = "I could not finish this request: the agent reported an error. Details are in the intern daemon log."
 	}
-	_, err := d.postSpaceTurnReply(turn, body, "", 0, 0)
+	_, err := d.postSpaceTurnReplyWithRecord(turn, body, "", 0, 0, false)
 	return err
-}
-
-const pickupReaction = "👍"
-
-func (d *Daemon) ensureReaction(messageID int64, reaction string) (msg IrvcMessage, existed bool, err error) {
-	d.mu.RLock()
-	self := d.self.Username
-	d.mu.RUnlock()
-	if self == "" && d.irvc != nil {
-		if me, merr := d.irvc.Me(); merr == nil {
-			d.mu.Lock()
-			d.self = me
-			d.mu.Unlock()
-			self = me.Username
-		}
-	}
-	msg, err = d.irvc.ToggleReaction(messageID, reaction)
-	if err != nil {
-		return IrvcMessage{}, false, err
-	}
-	if self != "" && slices.Contains(msg.Reactions[reaction], self) {
-		return msg, false, nil
-	}
-	msg, err = d.irvc.ToggleReaction(messageID, reaction)
-	return msg, true, err
 }
 
 // --- HTTP API Helpers & Bearer Token Auth ---
@@ -1033,12 +1018,7 @@ func (d *Daemon) handleReact(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var msg IrvcMessage
-	if msgID == ev.MessageID && reaction == pickupReaction {
-		msg, _, err = d.ensureReaction(msgID, reaction)
-	} else {
-		msg, err = d.irvc.ToggleReaction(msgID, reaction)
-	}
+	msg, err := d.irvc.ToggleReaction(msgID, reaction)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err)
 		return
@@ -1153,13 +1133,15 @@ func (d *Daemon) handleSpaceContext(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{
 		"space":           info,
-		"brief":           RenderSpaceBrief(info, files),
 		"memory":          mem,
 		"memoryBytes":     memBytes,
 		"memoryTruncated": memTrunc,
 		"files":           files,
 	}
-	if p.Role == MCPRoleCoordinator {
+	if p.Role == MCPRoleWorker {
+		resp["brief"] = RenderSpaceBrief(info, files)
+	}
+	if p.Role == MCPRoleCoordinator && d.cfg.workersEnabled() {
 		resp["repos"] = DiscoverRepos(d.cfg.ReposDir)
 	}
 	if memWarn != "" {
@@ -1268,10 +1250,21 @@ func (d *Daemon) handleSpaceFileWrite(w http.ResponseWriter, r *http.Request) {
 
 // --- Worker Delegation Endpoints ---
 
+func (d *Daemon) requireWorkersEnabled(w http.ResponseWriter) bool {
+	if !d.cfg.workersEnabled() {
+		writeErr(w, http.StatusForbidden, errors.New("workers are disabled in this intern configuration (workers_enabled=false)"))
+		return false
+	}
+	return true
+}
+
 func (d *Daemon) handleWorkerStart(w http.ResponseWriter, r *http.Request) {
 	p, err := d.requireCoordinator(r)
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !d.requireWorkersEnabled(w) {
 		return
 	}
 	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
@@ -1306,6 +1299,9 @@ func (d *Daemon) handleWorkerSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
+	if !d.requireWorkersEnabled(w) {
+		return
+	}
 	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1335,6 +1331,9 @@ func (d *Daemon) handleWorkerRead(w http.ResponseWriter, r *http.Request) {
 	p, err := d.requireCoordinator(r)
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !d.requireWorkersEnabled(w) {
 		return
 	}
 	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
@@ -1373,6 +1372,9 @@ func (d *Daemon) handleWorkerList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
+	if !d.requireWorkersEnabled(w) {
+		return
+	}
 	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1394,6 +1396,9 @@ func (d *Daemon) handleWorkerSearch(w http.ResponseWriter, r *http.Request) {
 	p, err := d.requireCoordinator(r)
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !d.requireWorkersEnabled(w) {
 		return
 	}
 	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
@@ -1438,6 +1443,9 @@ func (d *Daemon) handleWorkerAnswer(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
+	if !d.requireWorkersEnabled(w) {
+		return
+	}
 	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1469,6 +1477,9 @@ func (d *Daemon) handleWorkerStop(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, err)
 		return
 	}
+	if !d.requireWorkersEnabled(w) {
+		return
+	}
 	sp, _, err := d.resolveSpaceFromPrincipal(p, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err)
@@ -1493,6 +1504,9 @@ func (d *Daemon) handleWorkerArchive(w http.ResponseWriter, r *http.Request) {
 	p, err := d.requireCoordinator(r)
 	if err != nil {
 		writeErr(w, http.StatusForbidden, err)
+		return
+	}
+	if !d.requireWorkersEnabled(w) {
 		return
 	}
 	sp, turn, err := d.resolveSpaceFromPrincipal(p, r)
@@ -1523,6 +1537,9 @@ func (d *Daemon) handleWorkerAsk(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.Role != MCPRoleWorker {
 		writeErr(w, http.StatusForbidden, errors.New("forbidden: worker_ask is only available to workers"))
+		return
+	}
+	if !d.requireWorkersEnabled(w) {
 		return
 	}
 	wt, err := d.runtime.activeWorkerTurn(p.WorkerID)

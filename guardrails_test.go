@@ -50,6 +50,52 @@ func TestResolveReplyTarget(t *testing.T) {
 	}
 }
 
+func TestResolveReplyTargetChannelMode(t *testing.T) {
+	topDM := QueueEvent{ChannelID: 55, ChannelType: "dm", MessageID: 100}
+	topShared := QueueEvent{ChannelID: 54, ChannelType: "text", MessageID: 200}
+	inThread := QueueEvent{ChannelID: 54, ChannelType: "text", MessageID: 210, ThreadRootID: 200}
+
+	// Channel mode always posts directly to the channel (no thread, no reply_to), even inside a thread or with explicit mode.
+	for _, tc := range []struct {
+		ev          QueueEvent
+		workStarted bool
+		mode        string
+	}{
+		{topShared, false, ""},
+		{topShared, true, "thread"},
+		{topShared, false, "direct"},
+		{inThread, false, ""},
+		{inThread, true, "thread"},
+		{inThread, false, "direct"},
+	} {
+		got, err := resolveReplyTargetWithPolicy(tc.ev, tc.workStarted, tc.mode, 250, "channel")
+		if err != nil {
+			t.Fatalf("channel mode (%+v, mode=%q) unexpected error: %v", tc.ev, tc.mode, err)
+		}
+		if got.ChannelID != 54 || got.ReplyToID != 0 || got.ThreadRootID != 0 || got.StartedWork {
+			t.Fatalf("channel mode must post top-level with no reply_to/thread, got %+v", got)
+		}
+	}
+
+	// DMs remain unaffected by reply_mode="channel".
+	dmDirect, err := resolveReplyTargetWithPolicy(topDM, false, "direct", 105, "channel")
+	if err != nil || dmDirect.ReplyToID != 100 || dmDirect.ThreadRootID != 0 {
+		t.Fatalf("DM direct reply should remain unaffected in channel mode: %+v (%v)", dmDirect, err)
+	}
+	dmThread, err := resolveReplyTargetWithPolicy(topDM, false, "thread", 105, "channel")
+	if err != nil || dmThread.ThreadRootID != 100 || !dmThread.StartedWork {
+		t.Fatalf("DM thread reply should remain unaffected in channel mode: %+v (%v)", dmThread, err)
+	}
+
+	// Default "thread" and "" policies stay identical to resolveReplyTarget.
+	for _, policy := range []string{"", "thread"} {
+		got, err := resolveReplyTargetWithPolicy(topShared, false, "", 200, policy)
+		if err != nil || got.ThreadRootID != 200 || got.ReplyToID != 0 || !got.StartedWork {
+			t.Fatalf("policy %q should thread channel reply on 200: %+v (%v)", policy, got, err)
+		}
+	}
+}
+
 func TestCheckOutboundContent(t *testing.T) {
 	secrets := []string{"irvc_secret_token_123456"}
 	paths := []string{"/home/sean/workbench", "/home/sean"}
