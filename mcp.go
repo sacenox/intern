@@ -34,9 +34,11 @@ type mcpTool struct {
 }
 
 type MCPConfig struct {
-	Role     MCPRole
-	SpaceID  string
-	WorkerID string
+	Role            MCPRole
+	SpaceID         string
+	WorkerID        string
+	WorkersDisabled bool
+	PersonaText     string
 }
 
 var turnProperty = map[string]any{
@@ -400,17 +402,39 @@ var workerMCPTools = []mcpTool{
 }
 
 func toolsForRole(role MCPRole) []mcpTool {
+	return toolsForRoleWithWorkers(role, true)
+}
+
+func toolsForRoleWithWorkers(role MCPRole, workersEnabled bool) []mcpTool {
 	if role == MCPRoleWorker {
 		return workerMCPTools
 	}
-	return coordinatorMCPTools
+	if workersEnabled {
+		return coordinatorMCPTools
+	}
+	out := make([]mcpTool, 0, len(coordinatorMCPTools))
+	for _, t := range coordinatorMCPTools {
+		if strings.HasPrefix(t.Name, "worker_") {
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+func toolsForMCPConfig(cfg MCPConfig) []mcpTool {
+	return toolsForRoleWithWorkers(cfg.Role, !cfg.WorkersDisabled)
 }
 
 func mcpInstructionsForRole(role MCPRole) string {
-	if role == MCPRoleWorker {
+	return mcpInstructionsForConfig(MCPConfig{Role: role})
+}
+
+func mcpInstructionsForConfig(cfg MCPConfig) string {
+	if cfg.Role == MCPRoleWorker {
 		return workerInstructions
 	}
-	return coordinatorInstructions
+	return coordinatorInstructionsFor(!cfg.WorkersDisabled, cfg.PersonaText)
 }
 
 func runMCP(client *DaemonClient, cfg MCPConfig, in io.Reader, out io.Writer) error {
@@ -468,7 +492,7 @@ func handleMCPRequest(client *DaemonClient, cfg MCPConfig, req rpcRequest) rpcRe
 				"protocolVersion": proto,
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "intern", "version": "0.3.0"},
-				"instructions":    mcpInstructionsForRole(cfg.Role),
+				"instructions":    mcpInstructionsForConfig(cfg),
 			},
 		}
 	case "ping":
@@ -477,7 +501,7 @@ func handleMCPRequest(client *DaemonClient, cfg MCPConfig, req rpcRequest) rpcRe
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": toolsForRole(cfg.Role)},
+			Result:  map[string]any{"tools": toolsForMCPConfig(cfg)},
 		}
 	case "tools/call":
 		var params struct {
@@ -491,7 +515,7 @@ func handleMCPRequest(client *DaemonClient, cfg MCPConfig, req rpcRequest) rpcRe
 				Error:   &rpcError{Code: -32602, Message: "invalid params"},
 			}
 		}
-		text, isErr := callMCPTool(client, cfg.Role, params.Name, params.Arguments)
+		text, isErr := callMCPToolWithConfig(client, cfg, params.Name, params.Arguments)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -517,10 +541,18 @@ func deliveryResult(msg IrvcMessage) map[string]any {
 }
 
 func callMCPTool(client *DaemonClient, role MCPRole, name string, rawArgs json.RawMessage) (string, bool) {
+	return callMCPToolWithConfig(client, MCPConfig{Role: role}, name, rawArgs)
+}
+
+func callMCPToolWithConfig(client *DaemonClient, cfg MCPConfig, name string, rawArgs json.RawMessage) (string, bool) {
+	role := cfg.Role
 	if role == "" {
 		role = MCPRoleCoordinator
 	}
-	if !isToolInRole(name, role) {
+	if cfg.WorkersDisabled && strings.HasPrefix(name, "worker_") {
+		return fmt.Sprintf("tool %q is disabled because workers_enabled is false", name), true
+	}
+	if !isToolInRoleWithWorkers(name, role, !cfg.WorkersDisabled) {
 		return fmt.Sprintf("tool %q is not available for role %q", name, role), true
 	}
 	if len(rawArgs) == 0 {

@@ -218,3 +218,63 @@ func TestSpaceUTF8SafePaginationAndConcurrentAppend(t *testing.T) {
 		t.Fatalf("lost concurrent memory appends: got %d lines in %q", strings.Count(mem, "line"), mem)
 	}
 }
+
+func TestSpaceAgentsMDWorkersDisabledAndPersona(t *testing.T) {
+	info := SpaceInfo{
+		SpaceID:     "ch-77",
+		ChannelID:   77,
+		ChannelName: "shitposting",
+		IsDM:        false,
+		Scope:       "shared",
+	}
+
+	// Default (workers enabled, no persona) stays byte-for-byte identical to RenderSpaceAgentsMD.
+	defRendered := RenderSpaceAgentsMD(info, []string{"demo"}, nil)
+	optDefault := RenderSpaceAgentsMDWithOptions(info, []string{"demo"}, nil, SpaceRenderOptions{WorkersEnabled: true})
+	if defRendered != optDefault {
+		t.Fatalf("default RenderSpaceAgentsMDWithOptions diverged from RenderSpaceAgentsMD")
+	}
+	if !strings.Contains(defRendered, "## Available Repositories") || !strings.Contains(defRendered, "worker_start") {
+		t.Fatalf("default AGENTS.md missing repo/worker sections:\n%s", defRendered)
+	}
+
+	// Workers disabled without persona: omits worker delegation & Available Repositories.
+	noWorkers := RenderSpaceAgentsMDWithOptions(info, []string{"demo"}, nil, SpaceRenderOptions{WorkersEnabled: false})
+	for _, forbidden := range []string{"worker_start", "worker_send", "worker_read", "worker_answer", "worker_stop", "worker_archive", "## Available Repositories"} {
+		if strings.Contains(noWorkers, forbidden) {
+			t.Errorf("no-workers AGENTS.md must omit %q:\n%s", forbidden, noWorkers)
+		}
+	}
+	if strings.Contains(noWorkers, "## Persona") {
+		t.Fatalf("no-persona AGENTS.md must omit ## Persona:\n%s", noWorkers)
+	}
+
+	// Workers disabled WITH persona: includes ## Persona, minimal operational contract, omits corporate tone & workers.
+	withPersona := RenderSpaceAgentsMDWithOptions(info, []string{"demo"}, nil, SpaceRenderOptions{
+		WorkersEnabled: false,
+		PersonaText:    "You are Red. Be unhinged yet witty.",
+	})
+	if !strings.Contains(withPersona, "## Persona\nYou are Red. Be unhinged yet witty.") {
+		t.Fatalf("AGENTS.md missing Persona section:\n%s", withPersona)
+	}
+	for _, forbidden := range []string{"worker_start", "## Available Repositories", "Space Coordinator", "short, plain, and specific"} {
+		if strings.Contains(withPersona, forbidden) {
+			t.Errorf("persona+no-workers AGENTS.md must omit %q:\n%s", forbidden, withPersona)
+		}
+	}
+	for _, required := range []string{"intern_reply", "space_memory_write", "Shared-channel privacy"} {
+		if !strings.Contains(withPersona, required) {
+			t.Errorf("persona+no-workers AGENTS.md missing %q:\n%s", required, withPersona)
+		}
+	}
+
+	// Oversized persona is truncated cleanly in AGENTS.md.
+	hugePersona := strings.Repeat("x", AgentsPersonaMaxBytes+500)
+	truncAgents := RenderSpaceAgentsMDWithOptions(info, nil, nil, SpaceRenderOptions{
+		WorkersEnabled: false,
+		PersonaText:    hugePersona,
+	})
+	if !strings.Contains(truncAgents, "truncated; full persona provided in system instructions") {
+		t.Fatalf("expected oversized persona truncation note in AGENTS.md")
+	}
+}

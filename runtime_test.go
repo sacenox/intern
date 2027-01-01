@@ -364,3 +364,177 @@ func TestHandleReactCrossChannelAndUploadFilenameGuardrail(t *testing.T) {
 		t.Fatal("expected active MCP token blocked even in private DM")
 	}
 }
+
+func TestDaemonWorkersDisabledEndpoints(t *testing.T) {
+	d, mux, _ := newTestDaemonHTTP(t)
+	workersOff := false
+	d.cfg.WorkersEnabled = &workersOff
+
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 77, Type: "text", Name: "shitposting"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordTok := d.issueMCPToken(MCPRoleCoordinator, sp.SpaceID, "")
+	hdr := map[string]string{"Authorization": "Bearer " + coordTok}
+
+	// All coordinator worker HTTP endpoints must return 403 with a clear disabled error.
+	endpoints := []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{"POST", "/worker/start", map[string]any{"title": "t", "prompt": "p"}},
+		{"POST", "/worker/send", map[string]any{"worker": "w-1", "message": "hi"}},
+		{"GET", "/worker/read?worker=w-1", nil},
+		{"GET", "/worker/list", nil},
+		{"GET", "/worker/search?query=a", nil},
+		{"POST", "/worker/answer", map[string]any{"worker": "w-1", "question_id": "q-1", "answer": "yes"}},
+		{"POST", "/worker/stop", map[string]any{"worker": "w-1"}},
+		{"POST", "/worker/archive", map[string]any{"worker": "w-1"}},
+	}
+	for _, ep := range endpoints {
+		rec := doReq(t, mux, ep.method, ep.path, hdr, ep.body)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "workers_enabled=false") {
+			t.Errorf("%s %s expected 403 workers_enabled=false, got %d: %s", ep.method, ep.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// /space/context omits repos when workers are disabled.
+	ctxRec := doReq(t, mux, "GET", "/space/context", hdr, nil)
+	if ctxRec.Code != http.StatusOK {
+		t.Fatalf("GET /space/context failed: %d %s", ctxRec.Code, ctxRec.Body.String())
+	}
+	var ctxResp map[string]any
+	if err := json.Unmarshal(ctxRec.Body.Bytes(), &ctxResp); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasRepos := ctxResp["repos"]; hasRepos {
+		t.Fatalf("expected /space/context to omit repos when workers_enabled=false, got %#v", ctxResp["repos"])
+	}
+}
+
+func TestDaemonIgnoredUsersAndCatchUpSkipsDMs(t *testing.T) {
+	stateDir := t.TempDir()
+	st, err := openStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	dmMessagesFetched := false
+	irvcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/channels":
+			_ = json.NewEncoder(w).Encode([]IrvcChannel{
+				{ID: 77, Type: "text", Name: "shitposting"},
+				{ID: 88, Type: "dm", Name: "alice", Unread: 3},
+			})
+		case "/api/channels/88/messages":
+			dmMessagesFetched = true
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []IrvcMessage{{ID: 500, ChannelID: 88, UserID: 2, Username: "alice", Body: "hello dm"}},
+				"hasMore":  false,
+			})
+		case "/api/mentions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"mentions": []IrvcMention{
+					{
+						Kind:   "direct",
+						Unread: true,
+						Channel: IrvcChannel{
+							ID: 77, Type: "text", Name: "shitposting",
+						},
+						Message: IrvcMessage{
+							ID: 101, ChannelID: 77, UserID: 20, Username: "Intern", Body: "@red ping from bot",
+						},
+					},
+					{
+						Kind:   "direct",
+						Unread: true,
+						Channel: IrvcChannel{
+							ID: 77, Type: "text", Name: "shitposting",
+						},
+						Message: IrvcMessage{
+							ID: 102, ChannelID: 77, UserID: 30, Username: "xonecas", Body: "@red ping from human",
+						},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(irvcSrv.Close)
+
+	sm := newSpaceManager(stateDir, "")
+	hm := newHabitatManager(stateDir, "", sm)
+	workersOff := false
+	cfg := Config{
+		IrvcURL:         irvcSrv.URL,
+		StateDir:        stateDir,
+		SocketPath:      filepath.Join(stateDir, "red.sock"),
+		AllowedChannels: []string{"shitposting"},
+		AllowedDMUsers:  nil, // DMs disabled
+		IgnoredUsers:    []string{"intern"},
+		WorkersEnabled:  &workersOff,
+	}
+	d := &Daemon{
+		cfg:      cfg,
+		irvc:     newIrvcClient(irvcSrv.URL, "irvc_testtoken"),
+		store:    st,
+		spaces:   sm,
+		habitats: hm,
+		logger:   log.New(io.Discard, "", 0),
+		channels: map[int64]IrvcChannel{},
+		tokens:   map[string]mcpPrincipal{},
+	}
+	d.runtime = newRuntime(d, st, sm, hm, "")
+
+	me := IrvcUser{ID: 99, Username: "red"}
+	if err := d.catchUp(me); err != nil {
+		t.Fatalf("catchUp failed: %v", err)
+	}
+	if dmMessagesFetched {
+		t.Fatal("catchUp must NOT fetch unread DM messages when allowed_dm_users is empty")
+	}
+
+	// Live WS event from ignored user (case-insensitive) must be ignored; non-ignored user must be enqueued.
+	d.handleWSEvent(me, IrvcWSEvent{
+		Type: "message",
+		Message: &IrvcMessage{
+			ID: 103, ChannelID: 77, UserID: 20, Username: "INTERN", Body: "@red live bot ping",
+		},
+	})
+	d.handleWSEvent(me, IrvcWSEvent{
+		Type: "message",
+		Message: &IrvcMessage{
+			ID: 104, ChannelID: 77, UserID: 30, Username: "xonecas", Body: "@red live human ping",
+		},
+	})
+
+	// Claim queued items for ch-77: only messages 102 (catchUp) and 104 (live) should exist; 101 and 103 must be ignored.
+	spID := SpaceIDForChannel(77, false)
+	b1, err := st.ClaimNextTurn(TargetSpace, spID)
+	if err != nil || len(b1) != 1 {
+		t.Fatalf("first ClaimNextTurn = %+v err=%v", b1, err)
+	}
+	var ev1 QueueEvent
+	_ = json.Unmarshal([]byte(b1[0].PayloadJSON), &ev1)
+	if ev1.MessageID != 102 || ev1.Author != "xonecas" {
+		t.Fatalf("first claimed event = %+v, want msg 102 by xonecas", ev1)
+	}
+	b2, err := st.ClaimNextTurn(TargetSpace, spID)
+	if err != nil || len(b2) != 1 {
+		t.Fatalf("second ClaimNextTurn = %+v err=%v", b2, err)
+	}
+	var ev2 QueueEvent
+	_ = json.Unmarshal([]byte(b2[0].PayloadJSON), &ev2)
+	if ev2.MessageID != 104 || ev2.Author != "xonecas" {
+		t.Fatalf("second claimed event = %+v, want msg 104 by xonecas", ev2)
+	}
+	b3, err := st.ClaimNextTurn(TargetSpace, spID)
+	if err != nil || len(b3) != 0 {
+		t.Fatalf("expected no more queued events, got %+v err=%v", b3, err)
+	}
+}

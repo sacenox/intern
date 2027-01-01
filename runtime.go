@@ -302,7 +302,10 @@ func (rt *Runtime) EnsureSpace(ch IrvcChannel) (SpaceRecord, error) {
 }
 
 func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
-	repos := DiscoverRepos(rt.daemon.cfg.ReposDir)
+	var repos []string
+	if rt.daemon.cfg.workersEnabled() {
+		repos = DiscoverRepos(rt.daemon.cfg.ReposDir)
+	}
 	var skills []SkillSummary
 	if rt.daemon.skills != nil {
 		skills = rt.daemon.skills.List()
@@ -315,7 +318,10 @@ func (rt *Runtime) refreshSpaceFiles(sp *SpaceRecord) error {
 		Scope:       sp.Scope,
 		InputsRev:   sp.InputsRev,
 	}
-	changed, _, err := rt.spaces.EnsureSpaceDir(info, repos, skills)
+	changed, _, err := rt.spaces.EnsureSpaceDirWithOptions(info, repos, skills, SpaceRenderOptions{
+		WorkersEnabled: rt.daemon.cfg.workersEnabled(),
+		PersonaText:    rt.daemon.cfg.PersonaText,
+	})
 	if err != nil {
 		return err
 	}
@@ -803,7 +809,8 @@ func (rt *Runtime) buildCoordinatorPrompt(
 ) string {
 	var b strings.Builder
 	if includeInstructions {
-		b.WriteString("INSTRUCTIONS\n" + coordinatorInstructions + "\nEND INSTRUCTIONS\n\n")
+		inst := coordinatorInstructionsFor(rt.daemon.cfg.workersEnabled(), rt.daemon.cfg.PersonaText)
+		b.WriteString("INSTRUCTIONS\n" + inst + "\nEND INSTRUCTIONS\n\n")
 	}
 	for _, note := range systemNotes {
 		fmt.Fprintf(&b, "SYSTEM NOTE: %s\n\n", note.Note)

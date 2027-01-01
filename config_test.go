@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -113,5 +114,149 @@ func TestConfigSkillDirsAndTildeExpansion(t *testing.T) {
 	wantFromEnv := []string{filepath.Join(home, "env-skills"), "/srv/skills"}
 	if len(envCfg.SkillDirs) != len(wantFromEnv) || envCfg.SkillDirs[0] != wantFromEnv[0] || envCfg.SkillDirs[1] != wantFromEnv[1] {
 		t.Fatalf("env SkillDirs = %v, want %v", envCfg.SkillDirs, wantFromEnv)
+	}
+}
+
+func TestConfigWorkersEnabledPersonaAndExtraMCPServers(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	_ = os.Unsetenv("INTERN_WORKERS_ENABLED")
+	_ = os.Unsetenv("INTERN_PERSONA_FILE")
+
+	// Default config keeps workers enabled and persona empty.
+	defCfg, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !defCfg.workersEnabled() || defCfg.PersonaText != "" || len(defCfg.ExtraMCPServers) != 0 {
+		t.Fatalf("unexpected defaults: workersEnabled=%v persona=%q extras=%v", defCfg.workersEnabled(), defCfg.PersonaText, defCfg.ExtraMCPServers)
+	}
+
+	personaPath := filepath.Join(home, "red-persona.md")
+	if err := os.WriteFile(personaPath, []byte("\nYou are Red, a chaotic shitposter.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	rawCfg := `{
+		"workers_enabled": false,
+		"persona_file": "~/red-persona.md",
+		"extra_mcp_servers": [
+			{
+				"name": "websearch",
+				"command": "npx",
+				"args": ["-y", "websearch-mcp"],
+				"env": {"Z_KEY": "z", "A_KEY": "a"}
+			}
+		]
+	}`
+	if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.workersEnabled() {
+		t.Fatal("expected workers_enabled=false from config.json")
+	}
+	if cfg.PersonaFile != personaPath {
+		t.Fatalf("PersonaFile = %q, want %q", cfg.PersonaFile, personaPath)
+	}
+	if cfg.PersonaText != "You are Red, a chaotic shitposter." {
+		t.Fatalf("PersonaText = %q", cfg.PersonaText)
+	}
+	if len(cfg.ExtraMCPServers) != 1 || cfg.ExtraMCPServers[0].Name != "websearch" {
+		t.Fatalf("ExtraMCPServers = %+v", cfg.ExtraMCPServers)
+	}
+
+	// Env overrides for INTERN_WORKERS_ENABLED and INTERN_PERSONA_FILE.
+	altPersona := filepath.Join(t.TempDir(), "alt.md")
+	if err := os.WriteFile(altPersona, []byte("Alternate persona"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INTERN_WORKERS_ENABLED", "true")
+	t.Setenv("INTERN_PERSONA_FILE", altPersona)
+	envCfg, err := loadConfig(cfgPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !envCfg.workersEnabled() || envCfg.PersonaText != "Alternate persona" {
+		t.Fatalf("env overrides failed: workers=%v persona=%q", envCfg.workersEnabled(), envCfg.PersonaText)
+	}
+
+	// Invalid INTERN_WORKERS_ENABLED fails cleanly.
+	t.Setenv("INTERN_WORKERS_ENABLED", "notabool")
+	if _, err := loadConfig(cfgPath, Config{}); err == nil {
+		t.Fatal("expected invalid INTERN_WORKERS_ENABLED error")
+	}
+	_ = os.Unsetenv("INTERN_WORKERS_ENABLED")
+	_ = os.Unsetenv("INTERN_PERSONA_FILE")
+
+	// Missing, non-UTF-8, or oversized persona files fail loadConfig.
+	if _, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{PersonaFile: filepath.Join(t.TempDir(), "nope.md")}); err == nil {
+		t.Fatal("expected error for missing persona_file")
+	}
+	badUTF8 := filepath.Join(t.TempDir(), "bad.bin")
+	if err := os.WriteFile(badUTF8, []byte{0xff, 0xfe, 0x00}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{PersonaFile: badUTF8}); err == nil {
+		t.Fatal("expected error for non-UTF-8 persona_file")
+	}
+	tooBig := filepath.Join(t.TempDir(), "huge.md")
+	if err := os.WriteFile(tooBig, []byte(strings.Repeat("a", maxPersonaFileBytes+1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{PersonaFile: tooBig}); err == nil {
+		t.Fatal("expected error for oversized persona_file")
+	}
+
+	// ExtraMCPServers validation: reject reserved "intern", duplicates, empty name/command, invalid names.
+	badServers := [][]MCPServerConfig{
+		{{Name: "", Command: "cmd"}},
+		{{Name: "intern", Command: "cmd"}},
+		{{Name: "INTERN", Command: "cmd"}},
+		{{Name: "intern_deadbeef", Command: "cmd"}},
+		{{Name: "bad__name", Command: "cmd"}},
+		{{Name: "bad name", Command: "cmd"}},
+		{{Name: "websearch", Command: ""}},
+		{{Name: "websearch", Command: "a"}, {Name: "WebSearch", Command: "b"}},
+	}
+	for _, servers := range badServers {
+		if _, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{ExtraMCPServers: servers}); err == nil {
+			t.Errorf("expected validation error for ExtraMCPServers=%+v", servers)
+		}
+	}
+}
+
+func TestConfigIgnoredUsers(t *testing.T) {
+	ch := IrvcChannel{ID: 10, Type: "text", Name: "shitposting"}
+	dm := IrvcChannel{ID: 11, Type: "dm", Name: "intern"}
+
+	cfg := Config{
+		AllowedChannels: []string{"shitposting"},
+		AllowedDMUsers:  []string{"*"},
+		IgnoredUsers:    []string{"Intern", "@other-bot"},
+	}
+	if cfg.allowsEvent("mention", ch, "intern") {
+		t.Fatal("expected case-insensitive ignored user rejected in channel")
+	}
+	if cfg.allowsEvent("mention", ch, "OTHER-BOT") {
+		t.Fatal("expected @-prefixed ignored user rejected in channel")
+	}
+	if cfg.allowsEvent("dm", dm, "intern") {
+		t.Fatal("expected ignored user rejected in DM")
+	}
+	if !cfg.allowsEvent("mention", ch, "xonecas") {
+		t.Fatal("expected non-ignored user allowed in channel")
+	}
+
+	t.Setenv("INTERN_IGNORED_USERS", " intern , @helper ")
+	loaded, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.isIgnoredUser("INTERN") || !loaded.isIgnoredUser("helper") || loaded.isIgnoredUser("alice") {
+		t.Fatalf("unexpected INTERN_IGNORED_USERS matching: %v", loaded.IgnoredUsers)
 	}
 }

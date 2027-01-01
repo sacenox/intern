@@ -115,9 +115,11 @@ func runCLI(args []string) error {
 		}
 		client := newDaemonClient(cfg.SocketPath).withToken(strings.TrimSpace(os.Getenv("INTERN_MCP_TOKEN")))
 		return runMCP(client, MCPConfig{
-			Role:     role,
-			SpaceID:  strings.TrimSpace(*spaceFlag),
-			WorkerID: strings.TrimSpace(*workerFlag),
+			Role:            role,
+			SpaceID:         strings.TrimSpace(*spaceFlag),
+			WorkerID:        strings.TrimSpace(*workerFlag),
+			WorkersDisabled: !cfg.workersEnabled(),
+			PersonaText:     cfg.PersonaText,
 		}, os.Stdin, os.Stdout)
 	case "status":
 		cfg, err := loadConfig(configPath, overrides)

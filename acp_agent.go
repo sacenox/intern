@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,29 @@ Turn routing & IRVC tools:
 - Read worker outputs on demand via worker_read(worker, limit?, offset?); list with worker_list; search with worker_search.
 - Use space_memory_write to maintain concise working memory in MEMORY.md and space_file_write/space_file_read for files/ deliverables.
 - In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details. Never print or ask for INTERN_IRVC_TOKEN.`
+
+const coordinatorTurnRoutingNoWorkers = `Turn routing & IRVC tools:
+- Every EVENT header carries turn=<id>. Pass that turn value to intern_reply, intern_upload, intern_react, intern_catchup, intern_history, and intern_thread.
+- Reply with intern_reply(turn, body, mode?, thread_root_id?, reply_to?).
+- Upload media with intern_upload(turn, path, caption?, mode?, thread_root_id?, reply_to?).
+- Toggle reactions with intern_react(turn, reaction, message_id?).
+- Everyone in chat sees each post immediately; never send a follow-up message just confirming you replied or uploaded.
+- Use space_context and space_memory_write to maintain durable working memory in MEMORY.md, and space_file_write/space_file_read for files/.
+- In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details. Never print or ask for INTERN_IRVC_TOKEN.`
+
+func coordinatorInstructionsFor(workersEnabled bool, personaText string) string {
+	persona := strings.TrimSpace(personaText)
+	if workersEnabled {
+		if persona == "" {
+			return coordinatorInstructions
+		}
+		return coordinatorInstructions + "\n\n## Persona\n" + persona
+	}
+	if persona == "" {
+		return coordinatorContractHeaderNoWorkers + "\n\n" + coordinatorTurnRoutingNoWorkers
+	}
+	return persona + "\n\n" + coordinatorContractHeaderPersonaNoWorkers + "\n\n" + coordinatorTurnRoutingNoWorkers
+}
 
 const workerInstructions = `You are a delegated intern worker running in an isolated workspace.
 Prompts arrive from the Space coordinator, NOT directly from the human user.
@@ -129,7 +153,7 @@ func (p *acpAgentProc) systemPromptText() string {
 	if p.role == MCPRoleWorker {
 		return workerInstructions
 	}
-	return coordinatorInstructions
+	return coordinatorInstructionsFor(p.cfg.workersEnabled(), p.cfg.PersonaText)
 }
 
 func (p *acpAgentProc) mcpServersParam() []map[string]any {
@@ -154,7 +178,7 @@ func (p *acpAgentProc) mcpServersParam() []map[string]any {
 			"value": p.mcpToken,
 		})
 	}
-	return []map[string]any{
+	servers := []map[string]any{
 		{
 			"name":    "intern",
 			"command": p.exePath,
@@ -162,6 +186,35 @@ func (p *acpAgentProc) mcpServersParam() []map[string]any {
 			"env":     env,
 		},
 	}
+	if p.role == MCPRoleCoordinator {
+		for _, extra := range p.cfg.ExtraMCPServers {
+			extraArgs := slices.Clone(extra.Args)
+			if extraArgs == nil {
+				extraArgs = []string{}
+			}
+			extraEnv := make([]map[string]any, 0, len(extra.Env))
+			if len(extra.Env) > 0 {
+				keys := make([]string, 0, len(extra.Env))
+				for k := range extra.Env {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					extraEnv = append(extraEnv, map[string]any{
+						"name":  k,
+						"value": extra.Env[k],
+					})
+				}
+			}
+			servers = append(servers, map[string]any{
+				"name":    extra.Name,
+				"command": extra.Command,
+				"args":    extraArgs,
+				"env":     extraEnv,
+			})
+		}
+	}
+	return servers
 }
 
 func acpCommandForRole(role MCPRole, baseCmd []string) []string {
@@ -615,7 +668,7 @@ func (p *acpAgentProc) handleRequest(msg acpMessage) {
 		_ = conn.replyError(msg.ID, -32602, "invalid permission params: "+err.Error())
 		return
 	}
-	if allowed, allowAlways := isAllowedPermissionForRole(p.role, params.ToolCall, p.spaceDir); allowed {
+	if allowed, allowAlways := isAllowedPermissionForRoleWithConfig(p.role, params.ToolCall, p.spaceDir, p.cfg); allowed {
 		if allowAlways {
 			replyACPPermission(conn, p.logger, msg.ID, params.Options, "allow_once", "allow_always")
 		} else {
@@ -645,7 +698,11 @@ func replyACPPermission(conn *acpConn, logger *log.Logger, id json.RawMessage, o
 // isAllowedPermissionForRole enforces tool and filesystem permission boundaries per role.
 // Returns (allowed, allowAlways). Path-scoped file tools always return allowAlways=false.
 func isAllowedPermissionForRole(role MCPRole, tc acpToolCall, spaceDir string) (allowed bool, allowAlways bool) {
-	if isRoleMCPTool(tc, role) {
+	return isAllowedPermissionForRoleWithConfig(role, tc, spaceDir, Config{})
+}
+
+func isAllowedPermissionForRoleWithConfig(role MCPRole, tc acpToolCall, spaceDir string, cfg Config) (allowed bool, allowAlways bool) {
+	if isRoleMCPToolWithConfig(tc, role, cfg) {
 		return true, true
 	}
 	if role == MCPRoleCoordinator && spaceDir != "" {
@@ -657,7 +714,11 @@ func isAllowedPermissionForRole(role MCPRole, tc acpToolCall, spaceDir string) (
 }
 
 func isToolInRole(name string, role MCPRole) bool {
-	tools := toolsForRole(role)
+	return isToolInRoleWithWorkers(name, role, true)
+}
+
+func isToolInRoleWithWorkers(name string, role MCPRole, workersEnabled bool) bool {
+	tools := toolsForRoleWithWorkers(role, workersEnabled)
 	return slices.ContainsFunc(tools, func(t mcpTool) bool { return t.Name == name })
 }
 
@@ -665,18 +726,102 @@ func isSkillMCPToolName(name string) bool {
 	return name == "skill_list" || name == "skill_load"
 }
 
+func isValidMCPToolName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func matchesMCPServerName(candidate, configured string) bool {
+	candidate = strings.TrimSpace(candidate)
+	configured = strings.TrimSpace(configured)
+	if candidate == "" || configured == "" {
+		return false
+	}
+	if strings.EqualFold(candidate, configured) {
+		return true
+	}
+	lowCand := strings.ToLower(candidate)
+	lowCfg := strings.ToLower(configured)
+	if rest, ok := strings.CutPrefix(lowCand, lowCfg+"_"); ok && len(rest) >= 4 {
+		for _, r := range rest {
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isExtraMCPServerName(candidate string, extras []MCPServerConfig) bool {
+	for _, srv := range extras {
+		if matchesMCPServerName(candidate, srv.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+func isExtraMCPToolName(name string, extras []MCPServerConfig) bool {
+	if name == "" || len(extras) == 0 {
+		return false
+	}
+	lowName := strings.ToLower(name)
+	for _, srv := range extras {
+		lowSrv := strings.ToLower(strings.TrimSpace(srv.Name))
+		if lowSrv == "" {
+			continue
+		}
+		prefixes := []string{
+			"mcp__" + lowSrv + "__",
+			"mcp_" + lowSrv + "_",
+			lowSrv + "/",
+		}
+		if flatSrv := strings.ReplaceAll(lowSrv, "-", "_"); flatSrv != lowSrv {
+			prefixes = append(prefixes, "mcp__"+flatSrv+"__", "mcp_"+flatSrv+"_")
+		}
+		for _, prefix := range prefixes {
+			if strings.HasPrefix(lowName, prefix) {
+				tool := name[len(prefix):]
+				if isValidMCPToolName(tool) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
+	return isRoleMCPToolWithConfig(tc, role, Config{})
+}
+
+func isRoleMCPToolWithConfig(tc acpToolCall, role MCPRole, cfg Config) bool {
 	if strings.EqualFold(strings.TrimSpace(tc.Kind), "execute") {
 		return false
 	}
+	workersEnabled := cfg.workersEnabled()
 	if tc.Name == "call_mcp_tool" {
 		checkMap := func(m map[string]any) bool {
 			srv, _ := m["ServerName"].(string)
-			if !isInternServerName(srv) {
-				return false
-			}
 			tool, _ := m["ToolName"].(string)
-			return isToolInRole(strings.TrimSpace(tool), role)
+			tool = strings.TrimSpace(tool)
+			if isInternServerName(srv) {
+				return isToolInRoleWithWorkers(tool, role, workersEnabled)
+			}
+			if role == MCPRoleCoordinator && isExtraMCPServerName(srv, cfg.ExtraMCPServers) {
+				return isValidMCPToolName(tool)
+			}
+			return false
 		}
 		if len(tc.Args) > 0 && checkMap(tc.Args) {
 			return true
@@ -699,7 +844,7 @@ func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
 	if name == "" {
 		return false
 	}
-	if isToolInRole(name, role) {
+	if isToolInRoleWithWorkers(name, role, workersEnabled) {
 		if fromTitle && isSkillMCPToolName(name) {
 			return false
 		}
@@ -707,17 +852,20 @@ func isRoleMCPTool(tc acpToolCall, role MCPRole) bool {
 	}
 	for _, prefix := range []string{"mcp__intern__", "mcp_intern_", "intern/", "intern_"} {
 		if rest, ok := strings.CutPrefix(name, prefix); ok {
-			if isToolInRole(rest, role) {
+			if isToolInRoleWithWorkers(rest, role, workersEnabled) {
 				if fromTitle && isSkillMCPToolName(rest) {
 					return false
 				}
 				return true
 			}
 			// Handle older mcp_intern_reply -> intern_reply form for intern_* tools.
-			if isToolInRole("intern_"+strings.TrimPrefix(rest, "intern_"), role) {
+			if isToolInRoleWithWorkers("intern_"+strings.TrimPrefix(rest, "intern_"), role, workersEnabled) {
 				return true
 			}
 		}
+	}
+	if role == MCPRoleCoordinator && isExtraMCPToolName(name, cfg.ExtraMCPServers) {
+		return true
 	}
 	return false
 }

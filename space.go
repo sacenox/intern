@@ -16,13 +16,19 @@ import (
 )
 
 const (
-	MemorySoftWarnBytes = 24 * 1024
-	MemoryHardCapBytes  = 256 * 1024
-	SpaceBriefMaxBytes  = 1024
-	SpaceFileDefaultMax = 64 * 1024
-	SpaceFileHardMax    = 256 * 1024
-	SpaceFileMaxOnDisk  = 8 * 1024 * 1024
+	MemorySoftWarnBytes   = 24 * 1024
+	MemoryHardCapBytes    = 256 * 1024
+	SpaceBriefMaxBytes    = 1024
+	SpaceFileDefaultMax   = 64 * 1024
+	SpaceFileHardMax      = 256 * 1024
+	SpaceFileMaxOnDisk    = 8 * 1024 * 1024
+	AgentsPersonaMaxBytes = 4096
 )
+
+type SpaceRenderOptions struct {
+	WorkersEnabled bool
+	PersonaText    string
+}
 
 type SpaceInfo struct {
 	SpaceID     string `json:"spaceId"`
@@ -103,6 +109,12 @@ func (sm *SpaceManager) FilesDir(spaceID string) string {
 // EnsureSpaceDir creates the Space directory layout and refreshes read-only AGENTS.md
 // whenever its content changes. Returns (changed, contentHash, err).
 func (sm *SpaceManager) EnsureSpaceDir(info SpaceInfo, repos []string, skills []SkillSummary) (bool, string, error) {
+	return sm.EnsureSpaceDirWithOptions(info, repos, skills, SpaceRenderOptions{WorkersEnabled: true})
+}
+
+// EnsureSpaceDirWithOptions creates the Space directory layout and refreshes read-only AGENTS.md
+// using the provided rendering options. Returns (changed, contentHash, err).
+func (sm *SpaceManager) EnsureSpaceDirWithOptions(info SpaceInfo, repos []string, skills []SkillSummary, opts SpaceRenderOptions) (bool, string, error) {
 	dir := sm.SpaceDir(info.SpaceID)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return false, "", fmt.Errorf("create space dir %s: %w", dir, err)
@@ -118,7 +130,7 @@ func (sm *SpaceManager) EnsureSpaceDir(info SpaceInfo, repos []string, skills []
 		}
 	}
 
-	rendered := RenderSpaceAgentsMD(info, repos, skills)
+	rendered := RenderSpaceAgentsMDWithOptions(info, repos, skills, opts)
 	sum := sha256.Sum256([]byte(rendered))
 	hash := hex.EncodeToString(sum[:])
 
@@ -170,10 +182,40 @@ NEVER run shell commands or edit repository files directly—delegate all coding
 Parallel workers batch automatically: spawn them together, stay concise, and wait for the single wake update.
 Reply via intern_reply (or intern_upload/intern_react). Use MEMORY.md for durable notes and files/ for reports. Never edit AGENTS.md (read-only).`
 
+const coordinatorContractHeaderNoWorkers = `You are an intern Space Coordinator on irvc. Keep chat replies short, plain, and specific.
+Reply via intern_reply (or intern_upload/intern_react). Use MEMORY.md for durable notes and files/ for reports. Never edit AGENTS.md (read-only).`
+
+const coordinatorContractHeaderPersonaNoWorkers = `You are connected to irvc chat. Reply via intern_reply (or intern_upload/intern_react). Use space_context / space_memory_write for MEMORY.md and space_file_read / space_file_write for files/. Never edit AGENTS.md (read-only).`
+
+func CoordinatorContractHeaderFor(workersEnabled, hasPersona bool) string {
+	if workersEnabled {
+		return CoordinatorContractHeader
+	}
+	if hasPersona {
+		return coordinatorContractHeaderPersonaNoWorkers
+	}
+	return coordinatorContractHeaderNoWorkers
+}
+
 func RenderSpaceAgentsMD(info SpaceInfo, repos []string, skills []SkillSummary) string {
+	return RenderSpaceAgentsMDWithOptions(info, repos, skills, SpaceRenderOptions{WorkersEnabled: true})
+}
+
+func RenderSpaceAgentsMDWithOptions(info SpaceInfo, repos []string, skills []SkillSummary, opts SpaceRenderOptions) string {
+	persona := strings.TrimSpace(opts.PersonaText)
 	var b strings.Builder
-	b.WriteString(CoordinatorContractHeader)
+	b.WriteString(CoordinatorContractHeaderFor(opts.WorkersEnabled, persona != ""))
 	b.WriteString("\n\n")
+	if persona != "" {
+		b.WriteString("## Persona\n")
+		if len(persona) > AgentsPersonaMaxBytes {
+			b.WriteString(strings.TrimSpace(truncateUTF8Bytes(persona, AgentsPersonaMaxBytes)))
+			b.WriteString("\n... (truncated; full persona provided in system instructions)\n\n")
+		} else {
+			b.WriteString(persona)
+			b.WriteString("\n\n")
+		}
+	}
 	kind := "channel"
 	if info.IsDM {
 		kind = "DM"
@@ -182,22 +224,27 @@ func RenderSpaceAgentsMD(info SpaceInfo, repos []string, skills []SkillSummary) 
 		info.SpaceID, kind, info.ChannelName, info.ChannelID, info.Scope)
 	if info.Scope == "shared" {
 		b.WriteString("- Shared-channel privacy: NEVER include local machine paths, hostnames, login names, or private operational details in IRVC replies.\n")
+	} else if !opts.WorkersEnabled && persona != "" {
+		b.WriteString("- Private DM scope: never print or ask for INTERN_IRVC_TOKEN or secret tokens.\n")
 	} else {
 		b.WriteString("- Private DM scope: keep replies concise and never print or ask for INTERN_IRVC_TOKEN or secret tokens.\n")
 	}
-	b.WriteString("\n## Available Repositories\n")
-	if len(repos) == 0 {
-		b.WriteString("- (No git repositories discovered in repos_dir; omit `project` in `worker_start` for scratch workers.)\n")
-	} else {
-		for _, r := range repos {
-			fmt.Fprintf(&b, "- `%s`\n", r)
+	if opts.WorkersEnabled {
+		b.WriteString("\n## Available Repositories\n")
+		if len(repos) == 0 {
+			b.WriteString("- (No git repositories discovered in repos_dir; omit `project` in `worker_start` for scratch workers.)\n")
+		} else {
+			for _, r := range repos {
+				fmt.Fprintf(&b, "- `%s`\n", r)
+			}
 		}
 	}
 	if skillsBlock := RenderSkillsIndex(skills); skillsBlock != "" {
 		b.WriteByte('\n')
 		b.WriteString(skillsBlock)
 	}
-	b.WriteString(`
+	if opts.WorkersEnabled {
+		b.WriteString(`
 ## Delegation & Space Tools
 - Spawn workers with ` + "`worker_start(title, prompt, project?, files?)`" + `; iterate with ` + "`worker_send(worker, message, files?)`" + `.
 - Inspect worker output on demand with ` + "`worker_read(worker, limit?, offset?)`" + `, ` + "`worker_list(include_archived?)`" + `, ` + "`worker_search(query?, file?)`" + `.
@@ -206,6 +253,13 @@ func RenderSpaceAgentsMD(info SpaceInfo, repos []string, skills []SkillSummary) 
 - Maintain durable Space notes with ` + "`space_memory_write`" + ` (keep MEMORY.md compact; soft warning at 24 KB, hard cap 256 KB) and artifacts with ` + "`space_file_write`" + ` / ` + "`space_file_read`" + `.
 - Autonomous wake turns that only dispatch/answer workers do not need an IRVC message.
 `)
+	} else {
+		b.WriteString(`
+## Space Tools
+- Reply with ` + "`intern_reply`" + `, upload media with ` + "`intern_upload`" + `, or react with ` + "`intern_react`" + `.
+- Maintain durable Space notes with ` + "`space_memory_write`" + ` (keep MEMORY.md compact; soft warning at 24 KB, hard cap 256 KB) and artifacts with ` + "`space_file_write`" + ` / ` + "`space_file_read`" + `.
+`)
+	}
 	return b.String()
 }
 
