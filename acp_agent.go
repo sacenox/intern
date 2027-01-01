@@ -44,18 +44,53 @@ const coordinatorTurnRoutingNoWorkers = `Turn routing & IRVC tools:
 - Use space_context and space_memory_write to maintain durable working memory in MEMORY.md, and space_file_write/space_file_read for files/.
 - In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details. Never print or ask for INTERN_IRVC_TOKEN.`
 
+const coordinatorTurnRoutingNoWorkersChannel = `Turn routing & IRVC tools:
+- Every EVENT header carries turn=<id>. Pass that turn value to intern_reply, intern_upload, intern_react, intern_catchup, intern_history, and intern_thread.
+- Reply with intern_reply(turn, body). Replies post directly to the channel (no threads or reply-to links).
+- Upload media with intern_upload(turn, path, caption?). Uploads post directly to the channel.
+- Toggle reactions with intern_react(turn, reaction, message_id?).
+- Everyone in chat sees each post immediately; never send a follow-up message just confirming you replied or uploaded.
+- Use space_context and space_memory_write to maintain durable working memory in MEMORY.md, and space_file_write/space_file_read for files/.
+- In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details. Never print or ask for INTERN_IRVC_TOKEN.`
+
+const coordinatorInstructionsChannel = CoordinatorContractHeader + `
+
+Turn routing & IRVC tools:
+- Every EVENT header carries turn=<id>. Pass that turn value to intern_reply, intern_upload, intern_react, intern_catchup, intern_history, intern_thread, worker_start, worker_send, worker_answer, and worker_stop.
+- Reply with intern_reply(turn, body). Channel replies post directly to the channel (no threads or reply-to links).
+- Upload media with intern_upload(turn, path, caption?). Channel uploads post directly to the channel.
+- Toggle reactions with intern_react(turn, reaction, message_id?).
+- Everyone in chat sees each post immediately; never send a follow-up message just confirming you replied or uploaded.
+- Autonomous wake turns that only dispatch more work (worker_start / worker_send) or answer a worker (worker_answer) stay quiet automatically—do not spam IRVC.
+- Read worker outputs on demand via worker_read(worker, limit?, offset?); list with worker_list; search with worker_search.
+- Use space_memory_write to maintain concise working memory in MEMORY.md and space_file_write/space_file_read for files/ deliverables.
+- In scope=shared channels, never include local machine paths, hostnames, login names, or private operational details. Never print or ask for INTERN_IRVC_TOKEN.`
+
 func coordinatorInstructionsFor(workersEnabled bool, personaText string) string {
+	return coordinatorInstructionsWithOptions(workersEnabled, personaText, "thread")
+}
+
+func coordinatorInstructionsWithOptions(workersEnabled bool, personaText, replyMode string) string {
 	persona := strings.TrimSpace(personaText)
+	channelMode := strings.EqualFold(strings.TrimSpace(replyMode), "channel")
 	if workersEnabled {
-		if persona == "" {
-			return coordinatorInstructions
+		base := coordinatorInstructions
+		if channelMode {
+			base = coordinatorInstructionsChannel
 		}
-		return coordinatorInstructions + "\n\n## Persona\n" + persona
+		if persona == "" {
+			return base
+		}
+		return base + "\n\n## Persona\n" + persona
+	}
+	routing := coordinatorTurnRoutingNoWorkers
+	if channelMode {
+		routing = coordinatorTurnRoutingNoWorkersChannel
 	}
 	if persona == "" {
-		return coordinatorContractHeaderNoWorkers + "\n\n" + coordinatorTurnRoutingNoWorkers
+		return coordinatorContractHeaderNoWorkers + "\n\n" + routing
 	}
-	return persona + "\n\n" + coordinatorContractHeaderPersonaNoWorkers + "\n\n" + coordinatorTurnRoutingNoWorkers
+	return persona + "\n\n" + coordinatorContractHeaderPersonaNoWorkers + "\n\n" + routing
 }
 
 const workerInstructions = `You are a delegated intern worker running in an isolated workspace.
@@ -153,7 +188,7 @@ func (p *acpAgentProc) systemPromptText() string {
 	if p.role == MCPRoleWorker {
 		return workerInstructions
 	}
-	return coordinatorInstructionsFor(p.cfg.workersEnabled(), p.cfg.PersonaText)
+	return coordinatorInstructionsWithOptions(p.cfg.workersEnabled(), p.cfg.PersonaText, p.cfg.replyMode())
 }
 
 func (p *acpAgentProc) mcpServersParam() []map[string]any {

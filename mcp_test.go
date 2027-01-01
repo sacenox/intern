@@ -159,4 +159,46 @@ func TestMCPWorkersDisabledAndPersona(t *testing.T) {
 			t.Errorf("coordinator instructions missing operational rule %q:\n%s", required, inst)
 		}
 	}
+
+	// ReplyMode="channel" updates instructions and strips threading params from intern_reply/intern_upload schemas.
+	chanCfg := cfg
+	chanCfg.ReplyMode = "channel"
+	chanInit := handleMCPRequest(client, chanCfg, rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("4"),
+		Method:  "initialize",
+		Params:  json.RawMessage(`{"protocolVersion":"2024-11-05"}`),
+	})
+	chanInst, _ := chanInit.Result.(map[string]any)["instructions"].(string)
+	if !strings.Contains(chanInst, "Replies post directly to the channel") {
+		t.Fatalf("expected channel reply guidance in instructions:\n%s", chanInst)
+	}
+	if strings.Contains(chanInst, "thread_root_id") || strings.Contains(chanInst, "reply_to?") {
+		t.Fatalf("channel mode instructions should not tell model to pass thread_root_id/reply_to:\n%s", chanInst)
+	}
+	chanList := handleMCPRequest(client, chanCfg, rpcRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("5"),
+		Method:  "tools/list",
+	})
+	chanTools := chanList.Result.(map[string]any)["tools"].([]mcpTool)
+	for _, tool := range chanTools {
+		if tool.Name == "intern_reply" || tool.Name == "intern_upload" {
+			props := tool.InputSchema.(map[string]any)["properties"].(map[string]any)
+			for _, omitted := range []string{"mode", "thread_root_id", "reply_to"} {
+				if _, ok := props[omitted]; ok {
+					t.Errorf("channel mode %s schema should omit %q", tool.Name, omitted)
+				}
+			}
+		}
+	}
+	// Default toolsForRole(coordinator) must remain unmutated.
+	for _, tool := range toolsForRole(MCPRoleCoordinator) {
+		if tool.Name == "intern_reply" {
+			props := tool.InputSchema.(map[string]any)["properties"].(map[string]any)
+			if _, ok := props["thread_root_id"]; !ok {
+				t.Fatal("default coordinatorMCPTools intern_reply schema was mutated")
+			}
+		}
+	}
 }

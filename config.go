@@ -34,6 +34,7 @@ type Config struct {
 	SkillDirs            []string          `json:"skill_dirs,omitempty"`
 	PersonaFile          string            `json:"persona_file,omitempty"`
 	WorkersEnabled       *bool             `json:"workers_enabled,omitempty"`
+	ReplyMode            string            `json:"reply_mode,omitempty"`
 	ExtraMCPServers      []MCPServerConfig `json:"extra_mcp_servers,omitempty"`
 	ContextInitialLimit  int               `json:"context_initial_limit,omitempty"`
 	ContextMaxMessages   int               `json:"context_max_messages,omitempty"`
@@ -131,6 +132,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 			cfg.WorkersEnabled = &b
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("INTERN_REPLY_MODE")); v != "" {
+		cfg.ReplyMode = v
+	}
 	if v := strings.TrimSpace(os.Getenv("INTERN_CONTEXT_INITIAL_LIMIT")); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			cfg.ContextInitialLimit = n
@@ -193,6 +197,9 @@ func loadConfig(path string, overrides Config) (Config, error) {
 		b := *overrides.WorkersEnabled
 		cfg.WorkersEnabled = &b
 	}
+	if overrides.ReplyMode != "" {
+		cfg.ReplyMode = overrides.ReplyMode
+	}
 	if len(overrides.ExtraMCPServers) > 0 {
 		cfg.ExtraMCPServers = overrides.ExtraMCPServers
 	}
@@ -245,6 +252,12 @@ func loadConfig(path string, overrides Config) (Config, error) {
 	}
 	if err := validateExtraMCPServers(cfg.ExtraMCPServers); err != nil {
 		return Config{}, err
+	}
+	cfg.ReplyMode = strings.ToLower(strings.TrimSpace(cfg.ReplyMode))
+	switch cfg.ReplyMode {
+	case "", "thread", "channel":
+	default:
+		return Config{}, fmt.Errorf("invalid reply_mode %q: use \"thread\" or \"channel\"", cfg.ReplyMode)
 	}
 	cfg.UIAddr = strings.TrimSpace(cfg.UIAddr)
 	if cfg.UIAddr != "" {
@@ -308,6 +321,13 @@ func (c Config) workersEnabled() bool {
 		return true
 	}
 	return *c.WorkersEnabled
+}
+
+func (c Config) replyMode() string {
+	if strings.EqualFold(strings.TrimSpace(c.ReplyMode), "channel") {
+		return "channel"
+	}
+	return "thread"
 }
 
 func (c Config) isIgnoredUser(username string) bool {

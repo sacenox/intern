@@ -809,7 +809,7 @@ func (rt *Runtime) buildCoordinatorPrompt(
 ) string {
 	var b strings.Builder
 	if includeInstructions {
-		inst := coordinatorInstructionsFor(rt.daemon.cfg.workersEnabled(), rt.daemon.cfg.PersonaText)
+		inst := coordinatorInstructionsWithOptions(rt.daemon.cfg.workersEnabled(), rt.daemon.cfg.PersonaText, rt.daemon.cfg.replyMode())
 		b.WriteString("INSTRUCTIONS\n" + inst + "\nEND INSTRUCTIONS\n\n")
 	}
 	for _, note := range systemNotes {

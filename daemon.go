@@ -620,6 +620,9 @@ func (d *Daemon) checkContent(channelID int64, body string) error {
 }
 
 func (d *Daemon) resolveSpaceTarget(turn *spaceTurn, mode string, explicitThreadRootID, explicitReplyToID int64) (replyTarget, error) {
+	if d.cfg.replyMode() == "channel" && !turn.space.IsDM {
+		return replyTarget{ChannelID: turn.space.ChannelID}, nil
+	}
 	ev, _, workStarted := turn.snapshotAnchor()
 	if explicitThreadRootID > 0 || explicitReplyToID > 0 {
 		return replyTarget{
@@ -633,10 +636,14 @@ func (d *Daemon) resolveSpaceTarget(turn *spaceTurn, mode string, explicitThread
 		return replyTarget{ChannelID: turn.space.ChannelID}, nil
 	}
 	latestID := d.latestChannelMessageID(turn.space.ChannelID)
-	return resolveReplyTarget(ev, workStarted, mode, latestID)
+	return resolveReplyTargetWithPolicy(ev, workStarted, mode, latestID, d.cfg.replyMode())
 }
 
 func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicitThreadRootID, explicitReplyToID int64) (IrvcMessage, error) {
+	if d.cfg.replyMode() == "channel" && !turn.space.IsDM {
+		explicitThreadRootID = 0
+		explicitReplyToID = 0
+	}
 	dedupKey := fmt.Sprintf("%d:%d:%s", explicitThreadRootID, explicitReplyToID, strings.TrimSpace(body))
 	if msg, ok := turn.alreadyPosted(dedupKey); ok {
 		return msg, nil

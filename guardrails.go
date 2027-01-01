@@ -24,6 +24,15 @@ type replyTarget struct {
 }
 
 func resolveReplyTarget(ev QueueEvent, workThreadStarted bool, mode string, latestMsgID int64) (replyTarget, error) {
+	return resolveReplyTargetWithPolicy(ev, workThreadStarted, mode, latestMsgID, "thread")
+}
+
+func resolveReplyTargetWithPolicy(ev QueueEvent, workThreadStarted bool, mode string, latestMsgID int64, replyMode string) (replyTarget, error) {
+	if strings.EqualFold(strings.TrimSpace(replyMode), "channel") && ev.ChannelType != "dm" {
+		return replyTarget{
+			ChannelID: ev.ChannelID,
+		}, nil
+	}
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode != "" && mode != "direct" && mode != "thread" {
 		return replyTarget{}, fmt.Errorf("invalid mode %q: use \"direct\" or \"thread\"", mode)

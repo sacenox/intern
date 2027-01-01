@@ -538,3 +538,183 @@ func TestDaemonIgnoredUsersAndCatchUpSkipsDMs(t *testing.T) {
 		t.Fatalf("expected no more queued events, got %+v err=%v", b3, err)
 	}
 }
+
+func TestDaemonReplyModeChannelAndThreadDefault(t *testing.T) {
+	type sentPayload struct {
+		ChannelPath  string
+		Body         string
+		ReplyToID    int64
+		ThreadRootID int64
+	}
+	var sent []sentPayload
+	var nextID int64 = 900
+
+	irvcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			var req struct {
+				Body         string `json:"body"`
+				ReplyToID    int64  `json:"replyToId"`
+				ThreadRootID int64  `json:"threadRootId"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			sent = append(sent, sentPayload{
+				ChannelPath:  r.URL.Path,
+				Body:         req.Body,
+				ReplyToID:    req.ReplyToID,
+				ThreadRootID: req.ThreadRootID,
+			})
+			nextID++
+			_ = json.NewEncoder(w).Encode(IrvcMessage{
+				ID:           nextID,
+				ChannelID:    77,
+				Body:         req.Body,
+				ReplyToID:    req.ReplyToID,
+				ThreadRootID: req.ThreadRootID,
+			})
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/messages"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": []IrvcMessage{{ID: 250, ChannelID: 77, Body: "newer"}},
+				"hasMore":  false,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/upload":
+			_ = json.NewEncoder(w).Encode(map[string]any{"url": "/media/pic.png"})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/read"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(irvcSrv.Close)
+
+	setupDaemon := func(replyMode string) (*Daemon, *http.ServeMux) {
+		d, mux, _ := newTestDaemonHTTP(t)
+		d.cfg.ReplyMode = replyMode
+		d.irvc = newIrvcClient(irvcSrv.URL, "irvc_testtoken")
+		mux.HandleFunc("POST /reply", d.handleReply)
+		return d, mux
+	}
+
+	// 1) reply_mode="channel": /reply, /upload, and fallback reply all post directly to channel with replyTo=0, threadRoot=0.
+	d, mux := setupDaemon("channel")
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 77, Type: "text", Name: "shitposting"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.spaces.WriteSpaceFile(sp.SpaceID, "pic.png", "fakepng"); err != nil {
+		t.Fatal(err)
+	}
+	tok := d.issueMCPToken(MCPRoleCoordinator, sp.SpaceID, "")
+	ev := QueueEvent{
+		Kind:         "mention",
+		ChannelID:    77,
+		ChannelType:  "text",
+		ChannelName:  "shitposting",
+		Scope:        "shared",
+		MessageID:    210,
+		ThreadRootID: 200,
+		Author:       "xonecas",
+		Body:         "@red yo",
+	}
+	turn := &spaceTurn{
+		turnID:             "ch-77:210",
+		space:              sp,
+		primaryEvent:       &ev,
+		originChannelID:    77,
+		originThreadRootID: 200,
+		originMessageID:    210,
+	}
+	d.runtime.mu.Lock()
+	d.runtime.activeSpaceByID[sp.SpaceID] = turn
+	d.runtime.activeSpaceByTurn[turn.turnID] = turn
+	d.runtime.mu.Unlock()
+
+	hdr := map[string]string{
+		"Authorization": "Bearer " + tok,
+		turnHeader:      turn.turnID,
+	}
+	rec := doReq(t, mux, "POST", "/reply", hdr, map[string]any{
+		"body":         "direct channel reply",
+		"mode":         "thread",
+		"threadRootId": 200,
+		"replyToId":    210,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /reply failed: %d %s", rec.Code, rec.Body.String())
+	}
+	upRec := doReq(t, mux, "POST", "/upload", hdr, map[string]any{
+		"path":         "pic.png",
+		"caption":      "look",
+		"mode":         "thread",
+		"threadRootId": 200,
+		"replyToId":    210,
+	})
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("POST /upload failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	if err := d.runtime.postCoordinatorFallback(t.Context(), nil, turn, "fallback text"); err != nil {
+		t.Fatalf("postCoordinatorFallback failed: %v", err)
+	}
+	if len(sent) != 3 {
+		t.Fatalf("expected 3 sent messages in channel mode, got %d: %+v", len(sent), sent)
+	}
+	for i, s := range sent {
+		if s.ReplyToID != 0 || s.ThreadRootID != 0 {
+			t.Errorf("channel mode message[%d] (%q) had replyTo=%d threadRoot=%d, want 0/0", i, s.Body, s.ReplyToID, s.ThreadRootID)
+		}
+	}
+
+	// DM remains unaffected in channel mode (quotes msg 100 when latest is 250).
+	dmSp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 88, Type: "dm", Name: "xonecas"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dmEv := QueueEvent{Kind: "dm", ChannelID: 88, ChannelType: "dm", ChannelName: "xonecas", Scope: "private", MessageID: 100}
+	dmTurn := &spaceTurn{
+		turnID:          "dm-88:100",
+		space:           dmSp,
+		primaryEvent:    &dmEv,
+		originChannelID: 88,
+		originMessageID: 100,
+	}
+	if _, err := d.postSpaceTurnReply(dmTurn, "dm reply", "direct", 0, 0); err != nil {
+		t.Fatalf("DM reply failed: %v", err)
+	}
+	dmSent := sent[len(sent)-1]
+	if dmSent.ReplyToID != 100 || dmSent.ThreadRootID != 0 {
+		t.Fatalf("DM reply in channel mode should still quote msg 100, got %+v", dmSent)
+	}
+
+	// 2) Default reply_mode="" ("thread"): channel reply threads on msg 200 as before.
+	dDef, muxDef := setupDaemon("")
+	spDef, err := dDef.runtime.EnsureSpace(IrvcChannel{ID: 77, Type: "text", Name: "general"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokDef := dDef.issueMCPToken(MCPRoleCoordinator, spDef.SpaceID, "")
+	evDef := QueueEvent{Kind: "mention", ChannelID: 77, ChannelType: "text", ChannelName: "general", Scope: "shared", MessageID: 200}
+	turnDef := &spaceTurn{
+		turnID:             "ch-77:200",
+		space:              spDef,
+		primaryEvent:       &evDef,
+		originChannelID:    77,
+		originThreadRootID: 200,
+		originMessageID:    200,
+	}
+	dDef.runtime.mu.Lock()
+	dDef.runtime.activeSpaceByID[spDef.SpaceID] = turnDef
+	dDef.runtime.activeSpaceByTurn[turnDef.turnID] = turnDef
+	dDef.runtime.mu.Unlock()
+	recDef := doReq(t, muxDef, "POST", "/reply", map[string]string{
+		"Authorization": "Bearer " + tokDef,
+		turnHeader:      turnDef.turnID,
+	}, map[string]any{"body": "threaded reply"})
+	if recDef.Code != http.StatusOK {
+		t.Fatalf("default POST /reply failed: %d %s", recDef.Code, recDef.Body.String())
+	}
+	defSent := sent[len(sent)-1]
+	if defSent.ThreadRootID != 200 || defSent.ReplyToID != 0 {
+		t.Fatalf("default thread mode should thread on 200, got %+v", defSent)
+	}
+}

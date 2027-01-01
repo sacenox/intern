@@ -39,6 +39,7 @@ type MCPConfig struct {
 	WorkerID        string
 	WorkersDisabled bool
 	PersonaText     string
+	ReplyMode       string
 }
 
 var turnProperty = map[string]any{
@@ -423,7 +424,46 @@ func toolsForRoleWithWorkers(role MCPRole, workersEnabled bool) []mcpTool {
 }
 
 func toolsForMCPConfig(cfg MCPConfig) []mcpTool {
-	return toolsForRoleWithWorkers(cfg.Role, !cfg.WorkersDisabled)
+	base := toolsForRoleWithWorkers(cfg.Role, !cfg.WorkersDisabled)
+	if cfg.Role == MCPRoleWorker || !strings.EqualFold(strings.TrimSpace(cfg.ReplyMode), "channel") {
+		return base
+	}
+	out := make([]mcpTool, len(base))
+	copy(out, base)
+	for i, tool := range out {
+		switch tool.Name {
+		case "intern_reply":
+			out[i] = mcpTool{
+				Name:        "intern_reply",
+				Description: "Send a Markdown message directly to this Space's irvc channel (no threads or reply-to links) and mark it read. Enforces privacy guardrails.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"turn":       turnProperty,
+						"body":       map[string]any{"type": "string", "description": "Markdown message body"},
+						"channel_id": map[string]any{"type": "integer", "description": "Optional channel id (must match this Space's channel)"},
+					},
+					"required": []string{"body"},
+				},
+			}
+		case "intern_upload":
+			out[i] = mcpTool{
+				Name:        "intern_upload",
+				Description: "Upload an image or video file directly to this Space's irvc channel (no threads or reply-to links) with an optional caption. Enforces shared-channel privacy checks.",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"turn":       turnProperty,
+						"path":       map[string]any{"type": "string", "description": "Relative file path inside this Space's files/ directory"},
+						"caption":    map[string]any{"type": "string", "description": "Optional text caption"},
+						"channel_id": map[string]any{"type": "integer", "description": "Optional channel id (must match this Space's channel)"},
+					},
+					"required": []string{"path"},
+				},
+			}
+		}
+	}
+	return out
 }
 
 func mcpInstructionsForRole(role MCPRole) string {
@@ -434,7 +474,7 @@ func mcpInstructionsForConfig(cfg MCPConfig) string {
 	if cfg.Role == MCPRoleWorker {
 		return workerInstructions
 	}
-	return coordinatorInstructionsFor(!cfg.WorkersDisabled, cfg.PersonaText)
+	return coordinatorInstructionsWithOptions(!cfg.WorkersDisabled, cfg.PersonaText, cfg.ReplyMode)
 }
 
 func runMCP(client *DaemonClient, cfg MCPConfig, in io.Reader, out io.Writer) error {

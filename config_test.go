@@ -260,3 +260,55 @@ func TestConfigIgnoredUsers(t *testing.T) {
 		t.Fatalf("unexpected INTERN_IGNORED_USERS matching: %v", loaded.IgnoredUsers)
 	}
 }
+
+func TestConfigReplyMode(t *testing.T) {
+	_ = os.Unsetenv("INTERN_REPLY_MODE")
+
+	// Default (unset) resolves to "thread".
+	defCfg, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defCfg.ReplyMode != "" || defCfg.replyMode() != "thread" {
+		t.Fatalf("default ReplyMode = %q (%q), want \"\" (thread)", defCfg.ReplyMode, defCfg.replyMode())
+	}
+
+	// Explicit "thread" and "channel" via config.json.
+	for _, want := range []string{"thread", "channel"} {
+		cfgPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(cfgPath, []byte(`{"reply_mode":"`+strings.ToUpper(want)+`"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := loadConfig(cfgPath, Config{})
+		if err != nil {
+			t.Fatalf("loadConfig(%q) error: %v", want, err)
+		}
+		if cfg.ReplyMode != want || cfg.replyMode() != want {
+			t.Fatalf("ReplyMode = %q (%q), want %q", cfg.ReplyMode, cfg.replyMode(), want)
+		}
+	}
+
+	// INTERN_REPLY_MODE env overrides config.json.
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"reply_mode":"thread"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INTERN_REPLY_MODE", "channel")
+	envCfg, err := loadConfig(cfgPath, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if envCfg.replyMode() != "channel" {
+		t.Fatalf("INTERN_REPLY_MODE override = %q, want channel", envCfg.replyMode())
+	}
+
+	// Unknown value fails validation.
+	t.Setenv("INTERN_REPLY_MODE", "inline")
+	if _, err := loadConfig(cfgPath, Config{}); err == nil {
+		t.Fatal("expected error for invalid INTERN_REPLY_MODE")
+	}
+	_ = os.Unsetenv("INTERN_REPLY_MODE")
+	if _, err := loadConfig(filepath.Join(t.TempDir(), "missing.json"), Config{ReplyMode: "bogus"}); err == nil {
+		t.Fatal("expected error for invalid ReplyMode override")
+	}
+}
