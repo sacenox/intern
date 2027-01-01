@@ -35,6 +35,7 @@ type CatchupResult struct {
 	ChannelName   string          `json:"channelName,omitempty"`
 	SinceID       int64           `json:"sinceId"`
 	LatestID      int64           `json:"latestId"`
+	LatestAt      int64           `json:"-"`
 	Messages      []IrvcMessage   `json:"messages"`
 	Threads       []CatchupThread `json:"threads,omitempty"`
 	TotalMessages int             `json:"totalMessages"`
@@ -315,6 +316,7 @@ func catchUpChannelWith(src threadFetcher, store channelCursorStore, cfg Config,
 		ChannelName:   channelName,
 		SinceID:       sinceID,
 		LatestID:      latestID,
+		LatestAt:      latestAt,
 		Messages:      msgs,
 		Threads:       threads,
 		TotalMessages: len(msgs) + totalReplies,

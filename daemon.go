@@ -637,6 +637,10 @@ func (d *Daemon) resolveSpaceTarget(turn *spaceTurn, mode string, explicitThread
 }
 
 func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicitThreadRootID, explicitReplyToID int64) (IrvcMessage, error) {
+	return d.postSpaceTurnReplyWithRecord(turn, body, mode, explicitThreadRootID, explicitReplyToID, true)
+}
+
+func (d *Daemon) postSpaceTurnReplyWithRecord(turn *spaceTurn, body, mode string, explicitThreadRootID, explicitReplyToID int64, recordSeen bool) (IrvcMessage, error) {
 	if d.cfg.replyMode() == "channel" && !turn.space.IsDM {
 		explicitThreadRootID = 0
 		explicitReplyToID = 0
@@ -661,7 +665,9 @@ func (d *Daemon) postSpaceTurnReply(turn *spaceTurn, body, mode string, explicit
 	if err != nil {
 		return IrvcMessage{}, err
 	}
-	d.recordPosted(msg)
+	if recordSeen {
+		d.recordPosted(msg)
+	}
 	turn.markReplied(target.StartedWork, target.ThreadRootID)
 	turn.notePosted(dedupKey, msg)
 	return msg, nil
@@ -685,7 +691,7 @@ func (d *Daemon) postSpaceFailureNotice(turn *spaceTurn, cause error) error {
 	if exposesAgent || d.checkContent(turn.space.ChannelID, body) != nil {
 		body = "I could not finish this request: the agent reported an error. Details are in the intern daemon log."
 	}
-	_, err := d.postSpaceTurnReply(turn, body, "", 0, 0)
+	_, err := d.postSpaceTurnReplyWithRecord(turn, body, "", 0, 0, false)
 	return err
 }
 
@@ -1127,11 +1133,13 @@ func (d *Daemon) handleSpaceContext(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{
 		"space":           info,
-		"brief":           RenderSpaceBrief(info, files),
 		"memory":          mem,
 		"memoryBytes":     memBytes,
 		"memoryTruncated": memTrunc,
 		"files":           files,
+	}
+	if p.Role == MCPRoleWorker {
+		resp["brief"] = RenderSpaceBrief(info, files)
 	}
 	if p.Role == MCPRoleCoordinator && d.cfg.workersEnabled() {
 		resp["repos"] = DiscoverRepos(d.cfg.ReposDir)

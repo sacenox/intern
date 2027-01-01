@@ -573,7 +573,7 @@ func TestPersonaInjectionAGYAndGeneric(t *testing.T) {
 		t.Fatalf("generic ACP agent should not receive _meta, got %#v", meta)
 	}
 	rt := &Runtime{daemon: &Daemon{cfg: redCfg}}
-	prompt := rt.buildCoordinatorPrompt(
+	prompt, _ := rt.buildCoordinatorPrompt(
 		SpaceRecord{SpaceID: "ch-77", ChannelID: 77, ChannelName: "shitposting", Scope: "shared"},
 		"ch-77:100",
 		nil, nil, nil, nil,

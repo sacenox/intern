@@ -883,3 +883,217 @@ done
 		t.Fatalf("explicit POST /react expected 200 and 1 call, got %d calls=%d body=%s", rec.Code, explicitReactCalls.Load(), rec.Body.String())
 	}
 }
+
+func TestFailedTurnPreservesSeenCursorForNextTurn(t *testing.T) {
+	messages := []IrvcMessage{
+		{ID: 10, ChannelID: 77, UserID: 2, Username: "xonecas", Body: "@red turn one", CreatedAt: 1000},
+	}
+	nextID := int64(10)
+
+	irvcSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/messages"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"messages": messages,
+				"hasMore":  false,
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/messages"):
+			var req struct {
+				Body string `json:"body"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			nextID++
+			msg := IrvcMessage{
+				ID:        nextID,
+				ChannelID: 77,
+				UserID:    99,
+				Username:  "red",
+				Body:      req.Body,
+				CreatedAt: 1000 + nextID,
+			}
+			messages = append(messages, msg)
+			_ = json.NewEncoder(w).Encode(msg)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/read"):
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(irvcSrv.Close)
+
+	// Fake ACP server: turn 1 succeeds, turn 2 returns JSON-RPC error (staying alive), turn 3 succeeds.
+	// Records each received prompt line to promptsFile.
+	promptsFile := filepath.Join(t.TempDir(), "prompts.log")
+	fakeACP := filepath.Join(t.TempDir(), "fake-acp-turns.sh")
+	script := `#!/bin/sh
+turn=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"fake-acp","version":"0.1"}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      turn=$((turn + 1))
+      printf 'TURN=%s %s\n' "$turn" "$line" >> "` + promptsFile + `"
+      if [ "$turn" -eq 2 ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"backend restarted"}}\n' "$id"
+      else
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-1","update":{"sessionUpdate":"agent_message_chunk","messageId":"m%s","content":{"text":"reply %s"}}}}\n' "$turn" "$turn"
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(fakeACP, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	d, _, _ := newTestDaemonHTTP(t)
+	d.cfg.ACPCommand = []string{fakeACP}
+	d.cfg.ACPMode = "none"
+	d.cfg.ReplyMode = "channel"
+	d.irvc = newIrvcClient(irvcSrv.URL, "irvc_testtoken")
+	t.Cleanup(func() { d.runtime.Close() })
+
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 77, Type: "text", Name: "shitposting"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runMention := func(msg IrvcMessage) {
+		t.Helper()
+		ev := QueueEvent{
+			Kind:        "mention",
+			ChannelID:   77,
+			ChannelType: "text",
+			ChannelName: "shitposting",
+			Scope:       "shared",
+			MessageID:   msg.ID,
+			Author:      msg.Username,
+			Body:        msg.Body,
+			CreatedAt:   msg.CreatedAt,
+		}
+		if _, _, err := d.store.EnqueueIRVCMessage(sp.SpaceID, ev); err != nil {
+			t.Fatal(err)
+		}
+		batch, err := d.store.ClaimNextTurn(TargetSpace, sp.SpaceID)
+		if err != nil || len(batch) != 1 {
+			t.Fatalf("ClaimNextTurn(msg=%d) = %+v err=%v", msg.ID, batch, err)
+		}
+		d.runtime.executeSpaceTurn(t.Context(), sp.SpaceID, batch)
+	}
+
+	// Turn 1: msg 10 succeeds, posts reply msg 11, advances LastSeenID to 11.
+	runMention(messages[0])
+	if cur := d.store.GetCursor(77); cur.LastSeenID != 11 {
+		t.Fatalf("after turn 1 LastSeenID = %d, want 11", cur.LastSeenID)
+	}
+
+	// Turn 2: msg 12 fails in proc.Prompt and posts failure notice msg 13.
+	// Neither buildCoordinatorPrompt nor postSpaceFailureNotice may advance LastSeenID past 11.
+	nextID = 12
+	msg12 := IrvcMessage{ID: 12, ChannelID: 77, UserID: 2, Username: "xonecas", Body: "@red turn two fails", CreatedAt: 1012}
+	messages = append(messages, msg12)
+	runMention(msg12)
+	if cur := d.store.GetCursor(77); cur.LastSeenID != 11 {
+		t.Fatalf("after failed turn 2 LastSeenID = %d, want 11 (unchanged)", cur.LastSeenID)
+	}
+	if len(messages) != 4 || messages[3].ID != 13 || !strings.Contains(messages[3].Body, "could not finish") {
+		t.Fatalf("expected failure notice at msg 13, got %+v", messages)
+	}
+
+	// Turn 3: msg 14 runs on the existing session and must receive CONTEXT with msg 12, 13, and 14.
+	nextID = 14
+	msg14 := IrvcMessage{ID: 14, ChannelID: 77, UserID: 2, Username: "xonecas", Body: "@red turn three", CreatedAt: 1014}
+	messages = append(messages, msg14)
+	runMention(msg14)
+	if cur := d.store.GetCursor(77); cur.LastSeenID < 14 {
+		t.Fatalf("after turn 3 LastSeenID = %d, want >= 14", cur.LastSeenID)
+	}
+
+	rawLog, err := os.ReadFile(promptsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var turn3Line string
+	for _, ln := range strings.Split(strings.TrimSpace(string(rawLog)), "\n") {
+		if strings.HasPrefix(ln, "TURN=3 ") {
+			turn3Line = ln
+			break
+		}
+	}
+	if turn3Line == "" {
+		t.Fatalf("missing TURN=3 prompt in log:\n%s", string(rawLog))
+	}
+	for _, want := range []string{"CONTEXT channel=77", "12\\txonecas\\t@red turn two fails", "13\\tred\\tI could not finish", "14\\txonecas\\t@red turn three"} {
+		if !strings.Contains(turn3Line, want) {
+			t.Errorf("turn 3 prompt missing %q:\n%s", want, turn3Line)
+		}
+	}
+
+	// Verify explicit ContextInitialLimit > 0 is honored on fresh sessions.
+	d.cfg.ContextInitialLimit = 2
+	freshPrompt, pendingSeen := d.runtime.buildCoordinatorPrompt(
+		sp,
+		"ch-77:14",
+		[]QueueEvent{{Kind: "mention", ChannelID: 77, ChannelType: "text", ChannelName: "shitposting", MessageID: 14, Author: "xonecas", Body: "@red turn three"}},
+		nil, nil, nil,
+		true, false,
+	)
+	if len(pendingSeen) != 1 || pendingSeen[0].MessageID < 14 {
+		t.Fatalf("unexpected pendingSeen: %+v", pendingSeen)
+	}
+	if strings.Contains(freshPrompt, "10\txonecas\t@red turn one") {
+		t.Fatalf("ContextInitialLimit=2 should cap fresh session context to 2 latest messages:\n%s", freshPrompt)
+	}
+}
+
+func TestSpaceContextRoleAwareBrief(t *testing.T) {
+	d, mux, _ := newTestDaemonHTTP(t)
+	sp, err := d.runtime.EnsureSpace(IrvcChannel{ID: 77, Type: "text", Name: "shitposting"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Coordinator /space/context must NOT include the worker-only brief.
+	coordTok := d.issueMCPToken(MCPRoleCoordinator, sp.SpaceID, "")
+	coordRec := doReq(t, mux, "GET", "/space/context", map[string]string{"Authorization": "Bearer " + coordTok}, nil)
+	if coordRec.Code != http.StatusOK {
+		t.Fatalf("coordinator /space/context failed: %d %s", coordRec.Code, coordRec.Body.String())
+	}
+	var coordResp map[string]any
+	if err := json.Unmarshal(coordRec.Body.Bytes(), &coordResp); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasBrief := coordResp["brief"]; hasBrief {
+		t.Fatalf("coordinator /space/context must not include worker brief, got %#v", coordResp["brief"])
+	}
+	if strings.Contains(coordRec.Body.String(), "Delegated worker") || strings.Contains(coordRec.Body.String(), "worker_ask") {
+		t.Fatalf("coordinator /space/context leaked worker text: %s", coordRec.Body.String())
+	}
+
+	// Worker /space/context must still include RenderSpaceBrief.
+	wk, err := d.runtime.StartWorker(sp.SpaceID, nil, "check", "do thing", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerTok := d.issueMCPToken(MCPRoleWorker, sp.SpaceID, wk.ID)
+	workerRec := doReq(t, mux, "GET", "/space/context", map[string]string{"Authorization": "Bearer " + workerTok}, nil)
+	if workerRec.Code != http.StatusOK {
+		t.Fatalf("worker /space/context failed: %d %s", workerRec.Code, workerRec.Body.String())
+	}
+	var workerResp map[string]any
+	if err := json.Unmarshal(workerRec.Body.Bytes(), &workerResp); err != nil {
+		t.Fatal(err)
+	}
+	brief, _ := workerResp["brief"].(string)
+	if !strings.Contains(brief, "Delegated worker") || !strings.Contains(brief, "worker_ask") {
+		t.Fatalf("worker /space/context missing RenderSpaceBrief, got %q", brief)
+	}
+}
